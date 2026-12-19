@@ -55,6 +55,7 @@ $DownloadStatus = ''
 $DownloadOk = $false
 $ReadOnly = $false
 $RoutesStatus = ''
+$WarpRateLimited = $false
 
 function Write-Row {
   param([string]$Label, [string]$Value)
@@ -451,18 +452,43 @@ function Register-WarpDevice {
     locale = 'en_US'
   } | ConvertTo-Json -Compress
   $resp = $null
-  for ($attempt = 1; $attempt -le 6; $attempt++) {
+  $maxAttempts = 3
+  for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
     try {
       $resp = Invoke-RestMethod -Method Post -Uri 'https://api.cloudflareclient.com/v0a2158/reg' -Headers @{ 'CF-Client-Version' = 'a-6.11-2223' } -UserAgent 'okhttp/3.12.1' -ContentType 'application/json' -Body $payload -TimeoutSec 25 -ErrorAction Stop
       break
     } catch {
       $status = 0
       try { if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode } } catch {}
-      $wait = 0
-      if ($status -eq 429) { $wait = [int][Math]::Min(30, 2 * [Math]::Pow(2, $attempt - 1)) }
-      elseif ($status -eq 0 -or $status -ge 500) { $wait = 2 * $attempt }
-      else { break }
-      Start-Sleep -Seconds $wait
+      if ($status -eq 429) {
+        $script:WarpRateLimited = $true
+        if ($attempt -lt $maxAttempts) {
+          $wait = 5 * $attempt
+          Write-Host "  exit route $Slot/$WarpSlots: Cloudflare rate limit (HTTP 429); retrying in ${wait}s"
+          Start-Sleep -Seconds $wait
+          continue
+        }
+        break
+      }
+      if ($status -eq 0) {
+        if ($attempt -lt $maxAttempts) {
+          $wait = 3 * $attempt
+          Write-Host "  exit route $Slot/$WarpSlots: network error; retrying in ${wait}s"
+          Start-Sleep -Seconds $wait
+          continue
+        }
+        break
+      }
+      if ($status -ge 500) {
+        if ($attempt -lt $maxAttempts) {
+          $wait = 3 * $attempt
+          Write-Host "  exit route $Slot/$WarpSlots: server error (HTTP $status); retrying in ${wait}s"
+          Start-Sleep -Seconds $wait
+          continue
+        }
+        break
+      }
+      break
     }
   }
   if (-not $resp) { return $false }
@@ -556,6 +582,7 @@ function Install-WarpClient {
   if (Test-Path -LiteralPath $WarpBin) { return $true }
   New-Item -ItemType Directory -Force -Path $WarpDir | Out-Null
   $asset = 'wireproxy_windows_amd64.tar.gz'
+  Write-Host "  fetching tunnel client ($asset)..."
   $sums = Join-Path $Temp 'wireproxy-checksums.txt'
   $tarFile = Join-Path $Temp $asset
   try {
@@ -699,26 +726,53 @@ function Write-ProxiesFile {
 
 function Set-Proxies {
   $script:RoutesStatus = ''
+  $script:WarpRateLimited = $false
   if ($env:GRETONG_NO_PROXIES -eq '1') {
     $script:RoutesStatus = 'skipped'
     return
   }
+  Write-Host "Provisioning $WarpSlots local exit routes..."
   if (-not (Install-WarpClient)) {
     $script:RoutesStatus = 'unavailable'
     return
   }
   $ok = 0
+  $skipped = 0
   for ($slot = 1; $slot -le $WarpSlots; $slot++) {
-    if (Start-WarpSlot -Slot $slot) { $ok++ }
+    $dev = Join-Path $WarpDir "device-$slot.txt"
+    if ($script:WarpRateLimited -and -not (Test-Path -LiteralPath $dev)) {
+      $skipped++
+      continue
+    }
+    if (Start-WarpSlot -Slot $slot) {
+      $ok++
+      $port = Get-ConfPort -Path (Join-Path $WarpDir "proxy-$slot.conf")
+      Write-Host "  exit route $slot/$WarpSlots: up on 127.0.0.1:$port"
+    } else {
+      Write-Host "  exit route $slot/$WarpSlots: unavailable"
+      if ($script:WarpRateLimited -and -not (Test-Path -LiteralPath $dev)) { $skipped++ }
+    }
+  }
+  if ($skipped -gt 0) {
+    Write-Host "  $skipped local exit route(s) skipped after Cloudflare rate limit (HTTP 429)"
   }
   if ($ok -eq 0) {
-    $script:RoutesStatus = 'none (direct connection)'
-    Write-Warning 'no local exit route could be started; farming will use a direct connection'
+    if ($script:WarpRateLimited) {
+      $script:RoutesStatus = "unavailable (Cloudflare rate limit HTTP 429)"
+      Write-Warning 'Cloudflare is rate limiting new exit routes from this network; run the installer again later to add them'
+    } else {
+      $script:RoutesStatus = 'none (direct connection)'
+      Write-Warning 'no local exit route could be started; farming will use a direct connection'
+    }
     return
   }
   Set-WarpLauncher
   if (Write-ProxiesFile) {
-    $script:RoutesStatus = "$ok local tunnels"
+    if ($skipped -gt 0) {
+      $script:RoutesStatus = "$ok local tunnels ($skipped skipped: rate limited)"
+    } else {
+      $script:RoutesStatus = "$ok local tunnels"
+    }
   } else {
     $script:RoutesStatus = "$ok local tunnels (kept existing $ProxiesFile)"
   }

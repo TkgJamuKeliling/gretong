@@ -53,6 +53,7 @@ READ_ONLY=0
 ROUTES_STATUS=""
 WP_PRIV=""
 WP_PUB=""
+WARP_RATE_LIMITED=0
 
 if [ -t 1 ]; then
   B=$(printf '\033[1m')
@@ -549,6 +550,7 @@ warp_install() {
   fi
   mkdir -p "$WARP_DIR" 2>/dev/null || { warn "could not create $WARP_DIR"; return 1; }
   asset=$(warp_asset) || return 1
+  say "  fetching tunnel client ($asset)..."
   tar="$TMP/$asset"
   sums="$TMP/wireproxy-checksums.txt"
   if ! download "$WARP_RELEASE/checksums.txt" "$sums"; then
@@ -612,7 +614,7 @@ warp_device_field() {
 
 # Registers one anonymous free tunnel device unless this slot already has one.
 warp_register() {
-  local slot dev resp code attempt wait tos body peer v4 v6
+  local slot dev resp code attempt wait tos body peer v4 v6 max_attempts
   slot=$1
   dev="$WARP_DIR/device-$slot.txt"
   if [ -f "$dev" ] && [ -n "$(warp_device_field "$dev" priv)" ] && [ -n "$(warp_device_field "$dev" peer)" ] && [ -n "$(warp_device_field "$dev" v4)" ]; then
@@ -622,8 +624,9 @@ warp_register() {
   tos=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
   body=$(printf '{"key":"%s","install_id":"","fcm_token":"","tos":"%s","model":"PC","serial_number":"","locale":"en_US"}' "$WP_PUB" "$tos")
   resp="$TMP/warp-reg-$slot.json"
+  max_attempts=3
   attempt=1
-  while [ "$attempt" -le 6 ]; do
+  while [ "$attempt" -le "$max_attempts" ]; do
     code=$(curl -sS --max-time 25 -o "$resp" -w '%{http_code}' -X POST "https://api.cloudflareclient.com/v0a2158/reg" \
       -H "CF-Client-Version: a-6.11-2223" -H "User-Agent: okhttp/3.12.1" -H "Content-Type: application/json" \
       --data "$body" 2>/dev/null || true)
@@ -647,14 +650,17 @@ warp_register() {
     fi
     case "$code" in
       429)
-        wait=$(( 2 << (attempt - 1) ))
-        if [ "$wait" -gt 30 ]; then wait=30; fi
+        WARP_RATE_LIMITED=1
+        if [ "$attempt" -lt "$max_attempts" ]; then wait=$(( 5 * attempt )); else break; fi
+        say "  exit route $slot/$WARP_SLOTS: Cloudflare rate limit (HTTP 429); retrying in ${wait}s"
         ;;
       000|"")
-        wait=$(( 2 * attempt ))
+        if [ "$attempt" -lt "$max_attempts" ]; then wait=$(( 3 * attempt )); else break; fi
+        say "  exit route $slot/$WARP_SLOTS: network error; retrying in ${wait}s"
         ;;
       5*)
-        wait=$(( 2 * attempt ))
+        if [ "$attempt" -lt "$max_attempts" ]; then wait=$(( 3 * attempt )); else break; fi
+        say "  exit route $slot/$WARP_SLOTS: server error (HTTP $code); retrying in ${wait}s"
         ;;
       *)
         break
@@ -888,6 +894,7 @@ write_proxies_file() {
 # Provisions local exit routes at install time so farming works on a fresh machine.
 provision_proxies() {
   ROUTES_STATUS=""
+  WARP_RATE_LIMITED=0
   if [ "${GRETONG_NO_PROXIES:-0}" = 1 ]; then
     ROUTES_STATUS="skipped"
     return 0
@@ -897,27 +904,50 @@ provision_proxies() {
     warn "openssl is missing; local exit routes were not installed"
     return 0
   fi
+  say "Provisioning $WARP_SLOTS local exit routes..."
   if ! warp_install; then
     ROUTES_STATUS="unavailable"
     return 0
   fi
-  local slot ok
+  local slot ok skipped port
   ok=0
+  skipped=0
   slot=1
   while [ "$slot" -le "$WARP_SLOTS" ]; do
-    if warp_start_slot "$slot"; then
+    if [ "$WARP_RATE_LIMITED" = 1 ] && [ ! -f "$WARP_DIR/device-$slot.txt" ]; then
+      skipped=$((skipped + 1))
+    elif warp_start_slot "$slot"; then
       ok=$((ok + 1))
+      port=$(warp_conf_port "$WARP_DIR/proxy-$slot.conf" 2>/dev/null || true)
+      say "  exit route $slot/$WARP_SLOTS: up on 127.0.0.1:$port"
+    else
+      say "  exit route $slot/$WARP_SLOTS: unavailable"
+      if [ "$WARP_RATE_LIMITED" = 1 ] && [ ! -f "$WARP_DIR/device-$slot.txt" ]; then
+        skipped=$((skipped + 1))
+      fi
     fi
     slot=$((slot + 1))
   done
+  if [ "$skipped" -gt 0 ]; then
+    say "  $skipped local exit route(s) skipped after Cloudflare rate limit (HTTP 429)"
+  fi
   if [ "$ok" = 0 ]; then
-    ROUTES_STATUS="none (direct connection)"
-    warn "no local exit route could be started; farming will use a direct connection"
+    if [ "$WARP_RATE_LIMITED" = 1 ]; then
+      ROUTES_STATUS="unavailable (Cloudflare rate limit HTTP 429)"
+      warn "Cloudflare is rate limiting new exit routes from this network; run the installer again later to add them"
+    else
+      ROUTES_STATUS="none (direct connection)"
+      warn "no local exit route could be started; farming will use a direct connection"
+    fi
     return 0
   fi
   warp_write_up
   if write_proxies_file; then
-    ROUTES_STATUS="$ok local tunnels"
+    if [ "$skipped" -gt 0 ]; then
+      ROUTES_STATUS="$ok local tunnels ($skipped skipped: rate limited)"
+    else
+      ROUTES_STATUS="$ok local tunnels"
+    fi
   else
     ROUTES_STATUS="$ok local tunnels (kept existing $(display "$PROXIES_FILE"))"
   fi
