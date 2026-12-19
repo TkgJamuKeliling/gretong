@@ -6,7 +6,33 @@ Local OpenAI-compatible gateway for free-tier models. One binary, one command: r
 
 ## Install
 
-Download the archive for your platform from [Releases](https://github.com/TkgJamuKeliling/gretong/releases), verify against `SHA256SUMS`, and run `./gretong`.
+### Automatic (recommended)
+
+macOS and Linux:
+
+```bash
+curl -fsSL https://github.com/TkgJamuKeliling/gretong/releases/latest/download/install.sh | sh
+```
+
+If `curl` is not installed, use `wget`:
+
+```bash
+wget -qO- https://github.com/TkgJamuKeliling/gretong/releases/latest/download/install.sh | sh
+```
+
+Windows (PowerShell), one line — paste all of it at once:
+
+```powershell
+$p="$env:TEMP\gretong-install.cmd"; Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/TkgJamuKeliling/gretong/releases/latest/download/install.cmd" -OutFile $p; Unblock-File $p; & $p
+```
+
+The installer picks the archive for this machine, verifies it against `SHA256SUMS`, installs `gretong` to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\gretong`), adds that folder to your `PATH`, keeps the store private (`~/.gretong/store`), and prints the installed version. Run the same command again later to upgrade.
+
+Want to look first? Add `--check` to see what it would do, or `--dry-run` to see the plan. On Windows use `-Check` or `-DryRun` (or pass `--check` / `--dry-run` to `install.cmd`). Pin a release with `--tag v1.0.0` (`-Tag v1.0.0`).
+
+### Manual
+
+Download the archive for your platform from [Releases](https://github.com/TkgJamuKeliling/gretong/releases), verify against `SHA256SUMS`, extract, and run `./gretong`.
 
 Supported targets: macOS (arm64, x86_64), Linux (x86_64, aarch64), Windows (x86_64).
 
@@ -23,6 +49,13 @@ gretong doctor     check port, pool, and lane health
 gretong --version  print the version
 gretong --update   check for a newer release
 ```
+
+## Credits
+
+- [caveman](https://github.com/juliusbrussee/caveman) — terse reply style
+- [ponytail](https://github.com/dietrichgebert/ponytail) — deliberate simplification markers
+- [rtk](https://github.com/rtk-ai/rtk) — token-optimized command output
+- [petani-proxy](https://github.com/itzluthfi/petani-proxy) — inspiration
 
 ## License
 
