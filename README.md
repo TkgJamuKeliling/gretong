@@ -2,6 +2,8 @@
 
 Local OpenAI-compatible gateway for free-tier models. One binary, one command: run it, point any OpenAI client at `http://127.0.0.1:20218/v1`, and pick a `@grt/*` model.
 
+![gretong panel](screenshot.jpg)
+
 ## Install
 
 Download the archive for your platform from [Releases](https://github.com/TkgJamuKeliling/gretong/releases), verify against `SHA256SUMS`, and run `./gretong`.
