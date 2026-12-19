@@ -14,7 +14,15 @@ REPO="TkgJamuKeliling/gretong"
 PROG="gretong"
 BIN_DIR="${GRETONG_BIN_DIR:-$HOME/.local/bin}"
 TARGET="$BIN_DIR/$PROG"
-STORE="${GRETONG_HOME:-$HOME/.gretong}/store"
+HOME_DIR="${GRETONG_HOME:-$HOME/.gretong}"
+STORE="$HOME_DIR/store"
+WARP_DIR="$HOME_DIR/warp"
+WARP_BIN="$WARP_DIR/wireproxy"
+PROXIES_FILE="$HOME_DIR/proxies.txt"
+WARP_SLOTS=4
+WARP_VER="v1.1.3"
+WARP_RELEASE="https://github.com/pufferffish/wireproxy/releases/download/$WARP_VER"
+PROXIES_MARK="# gretong installer: exit routes (auto-provisioned)"
 
 TAG=""
 MODE="install"
@@ -42,6 +50,9 @@ VERSION_LINE=""
 DOWNLOAD_STATUS=""
 DOWNLOAD_OK=0
 READ_ONLY=0
+ROUTES_STATUS=""
+WP_PRIV=""
+WP_PUB=""
 
 if [ -t 1 ]; then
   B=$(printf '\033[1m')
@@ -518,6 +529,400 @@ path_plan() {
   fi
 }
 
+# Asset name of the userspace WireGuard client for this machine.
+warp_asset() {
+  case "$OS-$ARCH" in
+    darwin-arm64) printf '%s\n' wireproxy_darwin_arm64.tar.gz ;;
+    darwin-x64) printf '%s\n' wireproxy_darwin_amd64.tar.gz ;;
+    linux-x64) printf '%s\n' wireproxy_linux_amd64.tar.gz ;;
+    linux-arm64) printf '%s\n' wireproxy_linux_arm64.tar.gz ;;
+    *) return 1 ;;
+  esac
+}
+
+# Downloads the userspace tunnel client into the gretong home and verifies it
+# against the checksum the upstream release publishes.
+warp_install() {
+  local asset tar sums want actual
+  if [ -x "$WARP_BIN" ]; then
+    return 0
+  fi
+  mkdir -p "$WARP_DIR" 2>/dev/null || { warn "could not create $WARP_DIR"; return 1; }
+  asset=$(warp_asset) || return 1
+  tar="$TMP/$asset"
+  sums="$TMP/wireproxy-checksums.txt"
+  if ! download "$WARP_RELEASE/checksums.txt" "$sums"; then
+    warn "could not download the tunnel client checksums"
+    return 1
+  fi
+  want=$(awk -v a="$asset" '$2 == a { print tolower($1); exit }' "$sums")
+  if [ -z "$want" ]; then
+    warn "the tunnel client checksum list has no entry for $asset"
+    return 1
+  fi
+  if ! download "$WARP_RELEASE/$asset" "$tar"; then
+    warn "could not download the tunnel client ($asset)"
+    return 1
+  fi
+  actual=$(sha256 "$tar")
+  actual=$(printf '%s' "$actual" | tr 'A-F' 'a-f')
+  if [ "$actual" != "$want" ]; then
+    warn "the tunnel client download did not match its published checksum"
+    return 1
+  fi
+  if ! tar -xzf "$tar" -C "$WARP_DIR" 2>/dev/null; then
+    warn "could not unpack the tunnel client"
+    return 1
+  fi
+  if [ ! -f "$WARP_BIN" ]; then
+    warn "the tunnel client is missing after unpacking"
+    return 1
+  fi
+  chmod 755 "$WARP_BIN" 2>/dev/null || true
+  if [ "$OS" = darwin ]; then
+    xattr -dr com.apple.quarantine "$WARP_BIN" 2>/dev/null || true
+  fi
+  return 0
+}
+
+# Makes a fresh X25519 key pair with openssl; WP_PRIV and WP_PUB hold the bare
+# 32-byte keys in base64 as WireGuard wants them.
+warp_keypair() {
+  local der pub
+  der="$TMP/warp-key.der"
+  pub="$TMP/warp-pub.der"
+  if ! openssl genpkey -algorithm X25519 -outform DER -out "$der" 2>/dev/null; then
+    return 1
+  fi
+  tail -c 32 "$der" > "$TMP/warp-priv.bin" 2>/dev/null || return 1
+  if ! openssl pkey -inform DER -in "$der" -pubout -outform DER -out "$pub" 2>/dev/null; then
+    return 1
+  fi
+  tail -c 32 "$pub" > "$TMP/warp-pub.bin" 2>/dev/null || return 1
+  WP_PRIV=$(base64 < "$TMP/warp-priv.bin" | tr -d '\n')
+  WP_PUB=$(base64 < "$TMP/warp-pub.bin" | tr -d '\n')
+  rm -f "$der" "$pub" "$TMP/warp-priv.bin" "$TMP/warp-pub.bin"
+  [ -n "$WP_PRIV" ] && [ -n "$WP_PUB" ]
+}
+
+# Reads one key=value field from a saved device file.
+warp_device_field() {
+  sed -n "s/^$2=//p" "$1" 2>/dev/null | head -1
+}
+
+# Registers one anonymous free tunnel device unless this slot already has one.
+warp_register() {
+  local slot dev resp code attempt wait tos body peer v4 v6
+  slot=$1
+  dev="$WARP_DIR/device-$slot.txt"
+  if [ -f "$dev" ] && [ -n "$(warp_device_field "$dev" priv)" ] && [ -n "$(warp_device_field "$dev" peer)" ] && [ -n "$(warp_device_field "$dev" v4)" ]; then
+    return 0
+  fi
+  warp_keypair || return 1
+  tos=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+  body=$(printf '{"key":"%s","install_id":"","fcm_token":"","tos":"%s","model":"PC","serial_number":"","locale":"en_US"}' "$WP_PUB" "$tos")
+  resp="$TMP/warp-reg-$slot.json"
+  attempt=1
+  while [ "$attempt" -le 6 ]; do
+    code=$(curl -sS --max-time 25 -o "$resp" -w '%{http_code}' -X POST "https://api.cloudflareclient.com/v0a2158/reg" \
+      -H "CF-Client-Version: a-6.11-2223" -H "User-Agent: okhttp/3.12.1" -H "Content-Type: application/json" \
+      --data "$body" 2>/dev/null || true)
+    if [ "$code" = 200 ]; then
+      peer=$(tr ',' '\n' < "$resp" | grep -m1 '"public_key":"' | sed 's/.*"public_key":"\([^"]*\)".*/\1/')
+      v4=$(tr ',' '\n' < "$resp" | grep -m1 '"addresses"' | sed 's/.*"v4":"\([^"]*\)".*/\1/')
+      v6=$(tr ',' '\n' < "$resp" | awk '/"addresses"/{ getline; print; exit }' | sed 's/.*"v6":"\([^"]*\)".*/\1/')
+      if [ -n "$peer" ] && [ -n "$v4" ]; then
+        (
+          umask 077
+          {
+            printf 'priv=%s\n' "$WP_PRIV"
+            printf 'peer=%s\n' "$peer"
+            printf 'v4=%s\n' "$v4"
+            printf 'v6=%s\n' "$v6"
+          } > "$dev"
+        )
+        rm -f "$resp"
+        return 0
+      fi
+    fi
+    case "$code" in
+      429)
+        wait=$(( 2 << (attempt - 1) ))
+        if [ "$wait" -gt 30 ]; then wait=30; fi
+        ;;
+      000|"")
+        wait=$(( 2 * attempt ))
+        ;;
+      5*)
+        wait=$(( 2 * attempt ))
+        ;;
+      *)
+        break
+        ;;
+    esac
+    sleep "$wait" 2>/dev/null || sleep 1
+    attempt=$((attempt + 1))
+  done
+  rm -f "$resp"
+  return 1
+}
+
+# Writes one wireproxy config for a slot, binding its SOCKS5 listener on loopback.
+warp_write_conf() {
+  local slot port dev conf priv peer v4 v6
+  slot=$1
+  port=$2
+  dev="$WARP_DIR/device-$slot.txt"
+  conf="$WARP_DIR/proxy-$slot.conf"
+  priv=$(warp_device_field "$dev" priv)
+  peer=$(warp_device_field "$dev" peer)
+  v4=$(warp_device_field "$dev" v4)
+  v6=$(warp_device_field "$dev" v6)
+  if [ -z "$priv" ] || [ -z "$peer" ] || [ -z "$v4" ]; then
+    return 1
+  fi
+  (
+    umask 077
+    {
+      printf '[Interface]\n'
+      printf 'PrivateKey = %s\n' "$priv"
+      if [ -n "$v6" ]; then
+        printf 'Address = %s/32, %s/128\n' "$v4" "$v6"
+      else
+        printf 'Address = %s/32\n' "$v4"
+      fi
+      printf 'DNS = 1.1.1.1\n'
+      printf '\n'
+      printf '[Peer]\n'
+      printf 'PublicKey = %s\n' "$peer"
+      printf 'AllowedIPs = 0.0.0.0/0, ::/0\n'
+      printf 'Endpoint = engage.cloudflareclient.com:2408\n'
+      printf 'PersistentKeepalive = 25\n'
+      printf '\n'
+      printf '[Socks5]\n'
+      printf 'BindAddress = 127.0.0.1:%s\n' "$port"
+    } > "$conf"
+  )
+}
+
+# Reads the SOCKS5 port of one wireproxy config.
+warp_conf_port() {
+  sed -n 's/^BindAddress = 127\.0\.0\.1://p' "$1" 2>/dev/null | head -1
+}
+
+# Whether something is listening on a loopback TCP port.
+port_open() {
+  local port
+  port=$1
+  if have lsof; then
+    lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1 && return 0
+    return 1
+  fi
+  if have nc; then
+    nc -z 127.0.0.1 "$port" >/dev/null 2>&1 && return 0
+    return 1
+  fi
+  return 1
+}
+
+# Picks an unused high local port.
+pick_free_port() {
+  local i p
+  i=0
+  while [ "$i" -lt 60 ]; do
+    p=$(( 40000 + ( $(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' ') % 20000 ) ))
+    case "$p" in
+      ''|*[!0-9]*) p=$(( 40000 + $$ % 20000 )) ;;
+    esac
+    if ! port_open "$p"; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# Starts one slot's tunnel, reusing a live one or retrying a fresh port.
+warp_start_slot() {
+  local slot conf pidf log port attempt pid i
+  slot=$1
+  conf="$WARP_DIR/proxy-$slot.conf"
+  pidf="$WARP_DIR/proxy-$slot.pid"
+  log="$WARP_DIR/proxy-$slot.log"
+  if [ -f "$conf" ]; then
+    port=$(warp_conf_port "$conf")
+    if [ -n "$port" ] && port_open "$port"; then
+      return 0
+    fi
+  fi
+  if ! warp_register "$slot"; then
+    return 1
+  fi
+  attempt=0
+  while [ "$attempt" -lt 4 ]; do
+    port=$(warp_conf_port "$conf" 2>/dev/null || true)
+    if [ -z "$port" ] || port_open "$port"; then
+      port=$(pick_free_port) || return 1
+    fi
+    if ! warp_write_conf "$slot" "$port"; then
+      return 1
+    fi
+    if have nohup; then
+      nohup "$WARP_BIN" -c "$conf" -s > "$log" 2>&1 < /dev/null &
+    else
+      "$WARP_BIN" -c "$conf" -s > "$log" 2>&1 < /dev/null &
+    fi
+    pid=$!
+    printf '%s\n' "$pid" > "$pidf"
+    i=0
+    while [ "$i" -lt 40 ]; do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        break
+      fi
+      if port_open "$port"; then
+        return 0
+      fi
+      sleep 0.2 2>/dev/null || sleep 1
+      i=$((i + 1))
+    done
+    kill "$pid" 2>/dev/null || true
+    rm -f "$conf"
+    attempt=$((attempt + 1))
+  done
+  return 1
+}
+
+# Writes the installer launcher that brings tunnels back after a reboot.
+warp_write_up() {
+  local path
+  path="$WARP_DIR/up.sh"
+  cat > "$path" <<'EOF'
+#!/bin/sh
+# Starts the local exit routes gretong's installer provisioned.
+set -eu
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BIN="$DIR/wireproxy"
+[ -x "$BIN" ] || exit 0
+port_of() { sed -n 's/^BindAddress = 127\.0\.0\.1://p' "$1" | head -1; }
+port_open() {
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1 && return 0
+    return 1
+  fi
+  if command -v nc >/dev/null 2>&1; then
+    nc -z 127.0.0.1 "$1" >/dev/null 2>&1 && return 0
+    return 1
+  fi
+  return 1
+}
+for conf in "$DIR"/proxy-*.conf; do
+  [ -f "$conf" ] || continue
+  port=$(port_of "$conf")
+  [ -n "$port" ] || continue
+  if port_open "$port"; then continue; fi
+  if command -v nohup >/dev/null 2>&1; then
+    nohup "$BIN" -c "$conf" -s >>"$DIR/tunnel.log" 2>&1 </dev/null &
+  else
+    "$BIN" -c "$conf" -s >>"$DIR/tunnel.log" 2>&1 </dev/null &
+  fi
+  printf '%s\n' "$!" > "${conf%.conf}.pid"
+done
+i=0
+while [ "$i" -lt 30 ]; do
+  missing=0
+  for conf in "$DIR"/proxy-*.conf; do
+    [ -f "$conf" ] || continue
+    port=$(port_of "$conf")
+    [ -n "$port" ] || continue
+    if ! port_open "$port"; then missing=1; fi
+  done
+  [ "$missing" -eq 0 ] && exit 0
+  sleep 0.3 2>/dev/null || sleep 1
+  i=$((i + 1))
+done
+exit 0
+EOF
+  chmod 755 "$path" 2>/dev/null || true
+}
+
+# Writes ~/.gretong/proxies.txt from the live local tunnels. An existing file
+# the user made by hand is left alone.
+write_proxies_file() {
+  local tmp slot conf port had
+  had=0
+  if [ -s "$PROXIES_FILE" ]; then
+    if ! head -1 "$PROXIES_FILE" 2>/dev/null | grep -Fqx "$PROXIES_MARK"; then
+      return 1
+    fi
+    had=1
+  fi
+  tmp="$PROXIES_FILE.tmp.$$"
+  (
+    umask 077
+    {
+      printf '%s\n' "$PROXIES_MARK"
+      slot=1
+      while [ "$slot" -le "$WARP_SLOTS" ]; do
+        conf="$WARP_DIR/proxy-$slot.conf"
+        if [ -f "$conf" ]; then
+          port=$(warp_conf_port "$conf")
+          if [ -n "$port" ] && port_open "$port"; then
+            printf 'socks5h://127.0.0.1:%s\n' "$port"
+          fi
+        fi
+        slot=$((slot + 1))
+      done
+    } > "$tmp"
+  ) || { rm -f "$tmp"; return 1; }
+  if ! mv -f "$tmp" "$PROXIES_FILE"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if [ "$had" = 1 ]; then
+    touch "$PROXIES_FILE" 2>/dev/null || true
+  fi
+  return 0
+}
+
+# Provisions local exit routes at install time so farming works on a fresh machine.
+provision_proxies() {
+  ROUTES_STATUS=""
+  if [ "${GRETONG_NO_PROXIES:-0}" = 1 ]; then
+    ROUTES_STATUS="skipped"
+    return 0
+  fi
+  if ! have openssl; then
+    ROUTES_STATUS="unavailable (openssl missing)"
+    warn "openssl is missing; local exit routes were not installed"
+    return 0
+  fi
+  if ! warp_install; then
+    ROUTES_STATUS="unavailable"
+    return 0
+  fi
+  local slot ok
+  ok=0
+  slot=1
+  while [ "$slot" -le "$WARP_SLOTS" ]; do
+    if warp_start_slot "$slot"; then
+      ok=$((ok + 1))
+    fi
+    slot=$((slot + 1))
+  done
+  if [ "$ok" = 0 ]; then
+    ROUTES_STATUS="none (direct connection)"
+    warn "no local exit route could be started; farming will use a direct connection"
+    return 0
+  fi
+  warp_write_up
+  if write_proxies_file; then
+    ROUTES_STATUS="$ok local tunnels"
+  else
+    ROUTES_STATUS="$ok local tunnels (kept existing $(display "$PROXIES_FILE"))"
+  fi
+}
+
 check_download() {
   DOWNLOAD_OK=0
   local code path
@@ -565,6 +970,7 @@ print_summary() {
   if [ -n "$DOWNLOAD_STATUS" ]; then row "Download" "$DOWNLOAD_STATUS"; fi
   row "Install" "$(display "$TARGET")"
   row "PATH" "$PATH_STATUS"
+  if [ -n "$ROUTES_STATUS" ]; then row "Routes" "$ROUTES_STATUS"; fi
   row "Service" "$SERVICE_STATUS"
   if [ -n "$VERSION_LINE" ]; then row "Version" "$VERSION_LINE"; fi
   printf '\n'
@@ -600,6 +1006,7 @@ main() {
 
   if [ "$MODE" = check ] || [ "$MODE" = dry-run ]; then
     READ_ONLY=1
+    ROUTES_STATUS="would provision $WARP_SLOTS local tunnels"
     check_service
     path_plan
     if [ "$MODE" = check ]; then
@@ -642,6 +1049,7 @@ Manual download: https://github.com/$REPO/releases/latest"
   stop_service
   install_binary "$TMP/$BIN_IN_ARCHIVE"
   prepare_store
+  provision_proxies
   start_service
   add_path
 

@@ -26,9 +26,11 @@ Windows (PowerShell), one line — paste all of it at once:
 $p="$env:TEMP\gretong-install.cmd"; Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/TkgJamuKeliling/gretong/releases/latest/download/install.cmd" -OutFile $p; Unblock-File $p; & $p
 ```
 
-The installer picks the archive for this machine, verifies it against `SHA256SUMS`, installs `gretong` to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\gretong`), adds that folder to your `PATH`, keeps the store private (`~/.gretong/store`), and prints the installed version. Run the same command again later to upgrade.
+The installer picks the archive for this machine, verifies it against `SHA256SUMS`, installs `gretong` to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\gretong`), adds that folder to your `PATH`, keeps the store private (`~/.gretong/store`), and prints the installed version. It also sets up exit routes: four local tunnels (`~/.gretong/warp/`, client pinned to wireproxy v1.1.3) are registered and started, and `~/.gretong/proxies.txt` is written for you. Nothing else to configure — run `gretong` and it works. Run the same command again later to upgrade.
 
-Want to look first? Add `--check` to see what it would do, or `--dry-run` to see the plan. On Windows use `-Check` or `-DryRun` (or pass `--check` / `--dry-run` to `install.cmd`). Pin a release with `--tag v1.0.0` (`-Tag v1.0.0`).
+Want to look first? Add `--check` to see what it would do, or `--dry-run` to see the plan. On Windows use `-Check` or `-DryRun` (or pass `--check` / `--dry-run` to `install.cmd`). Pin a release with `--tag v1.0.1` (`-Tag v1.0.1`).
+
+Set `GRETONG_NO_PROXIES=1` before running the installer to skip route provisioning.
 
 ### Manual
 
@@ -52,16 +54,25 @@ gretong --update   check for a newer release
 
 ## Farming
 
-The service registers accounts for you and keeps them rotating. The provider counts sign-ups per network, so one address stops producing after a few accounts and the farm waits instead of hammering it. Give it more exit routes by writing them to `~/.gretong/proxies.txt`, one proxy URL per line:
+The service registers accounts for you and keeps them rotating. The provider counts sign-ups per network, so one address stops producing after a few accounts and the farm waits instead of hammering it.
+
+The installer already provisions four exit routes and writes them to `~/.gretong/proxies.txt`, one proxy URL per line:
+
+```
+socks5h://127.0.0.1:56661
+socks5h://127.0.0.1:55850
+socks5h://127.0.0.1:57608
+socks5h://127.0.0.1:45874
+```
+
+`gretong start` restarts the tunnels if they are down, so routes come back after a reboot. To use your own routes, replace the file (the installer leaves any `proxies.txt` without its marker header untouched):
 
 ```
 http://127.0.0.1:1080
 socks5h://127.0.0.1:1081
 ```
 
-Blank lines and `#` comments are ignored, and the file is re-read when it changes, so routes can be added while the service runs. Without the file the service uses `GRETONG_PROXIES` (comma-separated), then a direct connection.
-
-A fresh install has no proxy file, so it farms over the direct connection only. That route burns on the first sign-up cap: `gretong doctor` then prints `pool: absent` and the log shows `no fresh exit route left`. Add routes to keep farming.
+Blank lines and `#` comments are ignored, and the file is re-read when it changes, so routes can be added while the service runs. Without the file the service uses `GRETONG_PROXIES` (comma-separated), then a direct connection. `gretong doctor` prints `routes: N` for the route count.
 
 ## Credits
 

@@ -30,6 +30,13 @@ $BinDir = if ($env:GRETONG_BIN_DIR) { $env:GRETONG_BIN_DIR } else { Join-Path $e
 $Target = Join-Path $BinDir "$Prog.exe"
 $HomeDir = if ($env:GRETONG_HOME) { $env:GRETONG_HOME } else { Join-Path $env:USERPROFILE '.gretong' }
 $Store = Join-Path $HomeDir 'store'
+$WarpDir = Join-Path $HomeDir 'warp'
+$WarpBin = Join-Path $WarpDir 'wireproxy.exe'
+$ProxiesFile = Join-Path $HomeDir 'proxies.txt'
+$WarpSlots = 4
+$WarpVer = 'v1.1.3'
+$WarpRelease = "https://github.com/pufferffish/wireproxy/releases/download/$WarpVer"
+$ProxiesMark = '# gretong installer: exit routes (auto-provisioned)'
 $Asset = "$Prog-x86_64-pc-windows-gnu.tar.gz"
 $ArchiveDir = "$Prog-x86_64-pc-windows-gnu"
 
@@ -47,6 +54,7 @@ $ServiceWasRunning = $false
 $DownloadStatus = ''
 $DownloadOk = $false
 $ReadOnly = $false
+$RoutesStatus = ''
 
 function Write-Row {
   param([string]$Label, [string]$Value)
@@ -314,6 +322,408 @@ function Set-Store {
   }
 }
 
+function Invoke-WebFetch {
+  param([string]$Url, [string]$OutFile, [int]$Retries = 3)
+  for ($i = 1; $i -le $Retries; $i++) {
+    try {
+      Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $OutFile -ErrorAction Stop
+      return
+    } catch {
+      if ($i -eq $Retries) { throw }
+      Start-Sleep -Seconds (2 * $i)
+    }
+  }
+}
+
+function Get-ModValue {
+  param([System.Numerics.BigInteger]$Value, [System.Numerics.BigInteger]$Modulus)
+  $r = [System.Numerics.BigInteger]::Remainder($Value, $Modulus)
+  if ($r.Sign -lt 0) { $r = $r + $Modulus }
+  return $r
+}
+
+function ConvertFrom-LittleEndian {
+  param([byte[]]$Bytes)
+  $buf = New-Object -TypeName byte[] -ArgumentList ($Bytes.Length + 1)
+  [Array]::Copy($Bytes, $buf, $Bytes.Length)
+  return [System.Numerics.BigInteger]::new([byte[]]$buf)
+}
+
+function ConvertTo-LittleEndian {
+  param([System.Numerics.BigInteger]$Value, [int]$Length)
+  $raw = $Value.ToByteArray()
+  $out = New-Object -TypeName byte[] -ArgumentList $Length
+  $n = [Math]::Min($Length, $raw.Length)
+  [Array]::Copy($raw, $out, $n)
+  return ,$out
+}
+
+function Invoke-X25519 {
+  param([byte[]]$Scalar, [byte[]]$Point)
+  Add-Type -AssemblyName System.Numerics
+  $p = [System.Numerics.BigInteger]::Pow([System.Numerics.BigInteger]2, [System.Numerics.BigInteger]255) - 19
+  $a24 = [System.Numerics.BigInteger]121665
+  $x1 = Get-ModValue (ConvertFrom-LittleEndian $Point) $p
+  $x2 = [System.Numerics.BigInteger]1
+  $z2 = [System.Numerics.BigInteger]0
+  $x3 = $x1
+  $z3 = [System.Numerics.BigInteger]1
+  $swap = 0
+  for ($t = 254; $t -ge 0; $t--) {
+    $kt = ((($Scalar[$t -shr 3]) -shr ($t -band 7)) -band 1)
+    $swap = $swap -bxor $kt
+    if ($swap -ne 0) {
+      $tmp = $x2; $x2 = $x3; $x3 = $tmp
+      $tmp = $z2; $z2 = $z3; $z3 = $tmp
+    }
+    $swap = $kt
+    $a = Get-ModValue ($x2 + $z2) $p
+    $aa = Get-ModValue ($a * $a) $p
+    $b = Get-ModValue ($x2 - $z2) $p
+    $bb = Get-ModValue ($b * $b) $p
+    $e = Get-ModValue ($aa - $bb) $p
+    $c = Get-ModValue ($x3 + $z3) $p
+    $d = Get-ModValue ($x3 - $z3) $p
+    $da = Get-ModValue ($d * $a) $p
+    $cb = Get-ModValue ($c * $b) $p
+    $sum = Get-ModValue ($da + $cb) $p
+    $x3 = Get-ModValue ($sum * $sum) $p
+    $diff = Get-ModValue ($da - $cb) $p
+    $diff2 = Get-ModValue ($diff * $diff) $p
+    $z3 = Get-ModValue ($x1 * $diff2) $p
+    $x2 = Get-ModValue ($aa * $bb) $p
+    $inner = Get-ModValue ($aa + ($a24 * $e)) $p
+    $z2 = Get-ModValue ($e * $inner) $p
+  }
+  if ($swap -ne 0) {
+    $tmp = $x2; $x2 = $x3; $x3 = $tmp
+    $tmp = $z2; $z2 = $z3; $z3 = $tmp
+  }
+  $inv = [System.Numerics.BigInteger]::ModPow($z2, ($p - 2), $p)
+  $res = Get-ModValue ($x2 * $inv) $p
+  $bytes = ConvertTo-LittleEndian -Value $res -Length 32
+  return ,$bytes
+}
+
+function New-X25519KeyPair {
+  Add-Type -AssemblyName System.Numerics
+  $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+  $priv = New-Object -TypeName byte[] -ArgumentList 32
+  try { $rng.GetBytes($priv) } finally { $rng.Dispose() }
+  $priv[0] = [byte]($priv[0] -band 248)
+  $priv[31] = [byte]($priv[31] -band 127)
+  $priv[31] = [byte]($priv[31] -bor 64)
+  $base = New-Object -TypeName byte[] -ArgumentList 32
+  $base[0] = 9
+  $pub = Invoke-X25519 -Scalar $priv -Point $base
+  return [pscustomobject]@{
+    Private = [Convert]::ToBase64String($priv)
+    Public = [Convert]::ToBase64String($pub)
+  }
+}
+
+function Get-DeviceFields {
+  param([string]$Path)
+  $fields = @{}
+  if (Test-Path -LiteralPath $Path) {
+    foreach ($line in Get-Content -LiteralPath $Path) {
+      $i = $line.IndexOf('=')
+      if ($i -gt 0) { $fields[$line.Substring(0, $i)] = $line.Substring($i + 1) }
+    }
+  }
+  return $fields
+}
+
+function Register-WarpDevice {
+  param([int]$Slot)
+  $dev = Join-Path $WarpDir "device-$Slot.txt"
+  $fields = Get-DeviceFields -Path $dev
+  if ($fields['priv'] -and $fields['peer'] -and $fields['v4']) { return $true }
+  $kp = New-X25519KeyPair
+  $tos = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")
+  $payload = @{
+    key = $kp.Public
+    install_id = ''
+    fcm_token = ''
+    tos = $tos
+    model = 'PC'
+    serial_number = ''
+    locale = 'en_US'
+  } | ConvertTo-Json -Compress
+  $resp = $null
+  for ($attempt = 1; $attempt -le 6; $attempt++) {
+    try {
+      $resp = Invoke-RestMethod -Method Post -Uri 'https://api.cloudflareclient.com/v0a2158/reg' -Headers @{ 'CF-Client-Version' = 'a-6.11-2223' } -UserAgent 'okhttp/3.12.1' -ContentType 'application/json' -Body $payload -TimeoutSec 25 -ErrorAction Stop
+      break
+    } catch {
+      $status = 0
+      try { if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode } } catch {}
+      $wait = 0
+      if ($status -eq 429) { $wait = [int][Math]::Min(30, 2 * [Math]::Pow(2, $attempt - 1)) }
+      elseif ($status -eq 0 -or $status -ge 500) { $wait = 2 * $attempt }
+      else { break }
+      Start-Sleep -Seconds $wait
+    }
+  }
+  if (-not $resp) { return $false }
+  $peer = $null; $v4 = $null; $v6 = ''
+  try {
+    $peer = $resp.config.peers[0].public_key
+    $v4 = $resp.config.interface.addresses.v4
+    $v6 = [string]$resp.config.interface.addresses.v6
+  } catch { return $false }
+  if (-not $peer -or -not $v4) { return $false }
+  $lines = @(
+    "priv=$($kp.Private)",
+    "peer=$peer",
+    "v4=$v4",
+    "v6=$v6"
+  )
+  [IO.File]::WriteAllText($dev, (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+  return $true
+}
+
+function Write-WarpConfig {
+  param([int]$Slot, [int]$Port)
+  $dev = Join-Path $WarpDir "device-$Slot.txt"
+  $fields = Get-DeviceFields -Path $dev
+  if (-not $fields['priv'] -or -not $fields['peer'] -or -not $fields['v4']) { return $false }
+  $address = "$($fields['v4'])/32"
+  if ($fields['v6']) { $address = "$address, $($fields['v6'])/128" }
+  $lines = @(
+    '[Interface]',
+    "PrivateKey = $($fields['priv'])",
+    "Address = $address",
+    'DNS = 1.1.1.1',
+    '',
+    '[Peer]',
+    "PublicKey = $($fields['peer'])",
+    'AllowedIPs = 0.0.0.0/0, ::/0',
+    'Endpoint = engage.cloudflareclient.com:2408',
+    'PersistentKeepalive = 25',
+    '',
+    '[Socks5]',
+    "BindAddress = 127.0.0.1:$Port"
+  )
+  $conf = Join-Path $WarpDir "proxy-$Slot.conf"
+  [IO.File]::WriteAllText($conf, (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+  return $true
+}
+
+function Get-ConfPort {
+  param([string]$Path)
+  if (-not (Test-Path -LiteralPath $Path)) { return 0 }
+  foreach ($line in Get-Content -LiteralPath $Path) {
+    if ($line -match '^\s*BindAddress\s*=\s*127\.0\.0\.1:(\d+)') { return [int]$Matches[1] }
+  }
+  return 0
+}
+
+function Test-PortOpen {
+  param([int]$Port)
+  if ($Port -le 0) { return $false }
+  $client = New-Object System.Net.Sockets.TcpClient
+  try {
+    $ar = $client.BeginConnect('127.0.0.1', $Port, $null, $null)
+    if ($ar.AsyncWaitHandle.WaitOne(150)) {
+      $client.EndConnect($ar)
+      return $true
+    }
+    return $false
+  } catch {
+    return $false
+  } finally {
+    $client.Close()
+  }
+}
+
+function Get-FreePort {
+  $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+  try {
+    for ($i = 0; $i -lt 60; $i++) {
+      $b = New-Object -TypeName byte[] -ArgumentList 4
+      $rng.GetBytes($b)
+      $n = [int]([BitConverter]::ToUInt32($b, 0) % 20000) + 40000
+      if (-not (Test-PortOpen $n)) { return $n }
+    }
+  } finally {
+    $rng.Dispose()
+  }
+  return 0
+}
+
+function Install-WarpClient {
+  if (Test-Path -LiteralPath $WarpBin) { return $true }
+  New-Item -ItemType Directory -Force -Path $WarpDir | Out-Null
+  $asset = 'wireproxy_windows_amd64.tar.gz'
+  $sums = Join-Path $Temp 'wireproxy-checksums.txt'
+  $tarFile = Join-Path $Temp $asset
+  try {
+    Invoke-WebFetch -Url "$WarpRelease/checksums.txt" -OutFile $sums
+    $want = $null
+    foreach ($line in Get-Content -Path $sums) {
+      $trimmed = $line.Trim()
+      if ($trimmed -match "\s+$([regex]::Escape($asset))\s*$") {
+        $want = ($trimmed -split '\s+')[0].ToLowerInvariant()
+        break
+      }
+    }
+    if (-not $want) {
+      Write-Warning 'the tunnel client checksum list has no entry for this platform'
+      return $false
+    }
+    Invoke-WebFetch -Url "$WarpRelease/$asset" -OutFile $tarFile
+    if ((Get-Sha256 -Path $tarFile) -ne $want) {
+      Write-Warning 'the tunnel client download did not match its published checksum'
+      return $false
+    }
+    $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+    if (-not (Test-Path -LiteralPath $tar)) { $tar = 'tar.exe' }
+    & $tar -xzf $tarFile -C $WarpDir
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $WarpBin)) {
+      Write-Warning 'could not unpack the tunnel client'
+      return $false
+    }
+    Unblock-File -Path $WarpBin -ErrorAction SilentlyContinue
+    return $true
+  } catch {
+    Write-Warning "could not download the tunnel client: $($_.Exception.Message)"
+    return $false
+  }
+}
+
+function Start-WarpSlot {
+  param([int]$Slot)
+  $conf = Join-Path $WarpDir "proxy-$Slot.conf"
+  $pidFile = Join-Path $WarpDir "proxy-$Slot.pid"
+  $port = Get-ConfPort -Path $conf
+  if ($port -gt 0 -and (Test-PortOpen $port)) { return $true }
+  if (-not (Register-WarpDevice -Slot $Slot)) { return $false }
+  for ($attempt = 0; $attempt -lt 4; $attempt++) {
+    if ($port -le 0 -or (Test-PortOpen $port)) {
+      $port = Get-FreePort
+      if ($port -le 0) { return $false }
+    }
+    if (-not (Write-WarpConfig -Slot $Slot -Port $port)) { return $false }
+    $log = Join-Path $WarpDir "proxy-$Slot.log"
+    $errLog = Join-Path $WarpDir "proxy-$Slot.err.log"
+    $proc = $null
+    try {
+      $proc = Start-Process -FilePath $WarpBin -ArgumentList @('-c', $conf, '-s') -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errLog -ErrorAction Stop
+    } catch {
+      return $false
+    }
+    [IO.File]::WriteAllText($pidFile, "$($proc.Id)`n")
+    $up = $false
+    for ($i = 0; $i -lt 40; $i++) {
+      if ($proc.HasExited) { break }
+      if (Test-PortOpen $port) { $up = $true; break }
+      Start-Sleep -Milliseconds 200
+    }
+    if ($up) { return $true }
+    try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+    Remove-Item -LiteralPath $conf -Force -ErrorAction SilentlyContinue
+    $port = 0
+  }
+  return $false
+}
+
+function Set-WarpLauncher {
+  $path = Join-Path $WarpDir 'up.ps1'
+  $launcher = @'
+# Starts the local exit routes gretong's installer provisioned.
+$ErrorActionPreference = 'SilentlyContinue'
+$dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$bin = Join-Path $dir 'wireproxy.exe'
+if (-not (Test-Path -LiteralPath $bin)) { exit 0 }
+function Test-Open {
+  param([int]$Port)
+  if ($Port -le 0) { return $false }
+  $client = New-Object System.Net.Sockets.TcpClient
+  try {
+    $ar = $client.BeginConnect('127.0.0.1', $Port, $null, $null)
+    if ($ar.AsyncWaitHandle.WaitOne(150)) { $client.EndConnect($ar); return $true }
+    return $false
+  } catch {
+    return $false
+  } finally {
+    $client.Close()
+  }
+}
+function Get-Port {
+  param([string]$Path)
+  foreach ($line in Get-Content -LiteralPath $Path) {
+    if ($line -match '^\s*BindAddress\s*=\s*127\.0\.0\.1:(\d+)') { return [int]$Matches[1] }
+  }
+  return 0
+}
+foreach ($conf in Get-ChildItem -Path $dir -Filter 'proxy-*.conf') {
+  $port = Get-Port $conf.FullName
+  if ($port -le 0 -or (Test-Open $port)) { continue }
+  $log = [IO.Path]::ChangeExtension($conf.FullName, '.log')
+  $errLog = [IO.Path]::ChangeExtension($conf.FullName, '.err.log')
+  $proc = Start-Process -FilePath $bin -ArgumentList @('-c', $conf.FullName, '-s') -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errLog
+  if ($proc) { Set-Content -LiteralPath ([IO.Path]::ChangeExtension($conf.FullName, '.pid')) -Value $proc.Id }
+}
+$deadline = (Get-Date).AddSeconds(9)
+while ((Get-Date) -lt $deadline) {
+  $missing = $false
+  foreach ($conf in Get-ChildItem -Path $dir -Filter 'proxy-*.conf') {
+    $port = Get-Port $conf.FullName
+    if ($port -gt 0 -and -not (Test-Open $port)) { $missing = $true }
+  }
+  if (-not $missing) { break }
+  Start-Sleep -Milliseconds 300
+}
+exit 0
+'@
+  [IO.File]::WriteAllText($path, $launcher, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Write-ProxiesFile {
+  if (Test-Path -LiteralPath $ProxiesFile) {
+    $existing = @(Get-Content -LiteralPath $ProxiesFile -ErrorAction SilentlyContinue)
+    if ($existing.Count -gt 0 -and $existing[0].Trim() -ne $ProxiesMark) { return $false }
+  }
+  $out = New-Object System.Collections.Generic.List[string]
+  $out.Add($ProxiesMark)
+  for ($slot = 1; $slot -le $WarpSlots; $slot++) {
+    $port = Get-ConfPort -Path (Join-Path $WarpDir "proxy-$slot.conf")
+    if ($port -gt 0 -and (Test-PortOpen $port)) {
+      $out.Add("socks5h://127.0.0.1:$port")
+    }
+  }
+  [IO.File]::WriteAllText($ProxiesFile, (($out -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+  return $true
+}
+
+function Set-Proxies {
+  $script:RoutesStatus = ''
+  if ($env:GRETONG_NO_PROXIES -eq '1') {
+    $script:RoutesStatus = 'skipped'
+    return
+  }
+  if (-not (Install-WarpClient)) {
+    $script:RoutesStatus = 'unavailable'
+    return
+  }
+  $ok = 0
+  for ($slot = 1; $slot -le $WarpSlots; $slot++) {
+    if (Start-WarpSlot -Slot $slot) { $ok++ }
+  }
+  if ($ok -eq 0) {
+    $script:RoutesStatus = 'none (direct connection)'
+    Write-Warning 'no local exit route could be started; farming will use a direct connection'
+    return
+  }
+  Set-WarpLauncher
+  if (Write-ProxiesFile) {
+    $script:RoutesStatus = "$ok local tunnels"
+  } else {
+    $script:RoutesStatus = "$ok local tunnels (kept existing $ProxiesFile)"
+  }
+}
+
 function Test-Download {
   $script:DownloadOk = $false
   if ($script:LocalBase) {
@@ -354,6 +764,7 @@ function Show-Summary {
   if ($DownloadStatus) { Write-Row 'Download' $DownloadStatus }
   Write-Row 'Install' $Target
   Write-Row 'PATH' $PathStatus
+  if ($RoutesStatus) { Write-Row 'Routes' $RoutesStatus }
   Write-Row 'Service' $ServiceStatus
   if ($VersionLine) { Write-Row 'Version' $VersionLine }
   Write-Host ''
@@ -399,6 +810,7 @@ try {
 
   if ($Check -or $DryRun) {
     $script:ReadOnly = $true
+    $RoutesStatus = "would provision $WarpSlots local tunnels"
     Get-ServiceState
     if (Test-UserPathContainsBin) {
       $PathStatus = 'already on user PATH'
@@ -465,6 +877,7 @@ try {
   Stop-ServiceIfRunning
   Install-Binary -File $binary
   Set-Store
+  Set-Proxies
   Start-ServiceIfWasRunning
   Add-UserPath
 
