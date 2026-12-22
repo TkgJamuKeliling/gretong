@@ -28,7 +28,7 @@ $p="$env:TEMP\gretong-install.cmd"; Invoke-WebRequest -UseBasicParsing -Uri "htt
 
 The installer picks the archive for this machine, verifies it against `SHA256SUMS`, installs `gretong` to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\gretong`), adds that folder to your `PATH`, keeps the store private (`~/.gretong/store`), and prints the installed version. It also sets up exit routes: four local tunnels (`~/.gretong/warp/`, client pinned to wireproxy v1.1.3) are registered and started, and `~/.gretong/proxies.txt` is written for you. Nothing else to configure — run `gretong` and it works. Run the same command again later to upgrade.
 
-Want to look first? Add `--check` to see what it would do, or `--dry-run` to see the plan. On Windows use `-Check` or `-DryRun` (or pass `--check` / `--dry-run` to `install.cmd`). Pin a release with `--tag v1.0.1` (`-Tag v1.0.1`).
+Want to look first? Add `--check` to see what it would do, or `--dry-run` to see the plan. On Windows use `-Check` or `-DryRun` (or pass `--check` / `--dry-run` to `install.cmd`). Pin a release with `--tag v1.0.3` (`-Tag v1.0.3`).
 
 Set `GRETONG_NO_PROXIES=1` before running the installer to skip route provisioning.
 
@@ -49,7 +49,7 @@ gretong models     list the @grt/* models
 gretong combo      list, add, set, or remove model groups
 gretong doctor     check port, pool, and lane health
 gretong --version  print the version
-gretong --update   check for a newer release
+gretong update     download and install a newer release
 ```
 
 ## Farming
