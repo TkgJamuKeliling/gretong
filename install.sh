@@ -44,6 +44,7 @@ PATH_STATUS=""
 PATH_RC=""
 SERVICE_WAS_RUNNING=0
 SERVICE_STATUS=""
+AUTOSTART_STATUS=""
 CHECKSUM=""
 FORMAT=""
 VERSION_LINE=""
@@ -83,6 +84,7 @@ Options:
   --tag <tag>    Install a specific release (for example v1.0.0)
   --check        Report what would happen; no changes, no download
   --dry-run      Print the install plan; no changes, no download
+  --provision    Rebuild local exit routes only; no binary install
   -h, --help     Show this help
 
 Downloads from:
@@ -118,6 +120,10 @@ parse_args() {
         ;;
       --dry-run)
         MODE=dry-run
+        shift
+        ;;
+      --provision)
+        MODE=provision
         shift
         ;;
       -h|--help)
@@ -334,6 +340,42 @@ stop_service() {
 Run '$TARGET stop' and try again."
   fi
   SERVICE_STATUS="stopped for upgrade"
+}
+
+autostart_install() {
+  if [ "${GRETONG_NO_AUTOSTART:-0}" = "1" ]; then
+    AUTOSTART_STATUS="skipped"
+    return 0
+  fi
+  local out
+  if out=$("$TARGET" autostart install 2>/dev/null); then
+    out=$(printf '%s\n' "$out" | sed -n '1p' | tr -d '\r')
+    AUTOSTART_STATUS=${out#autostart: }
+    # The login service may have started the daemon (macOS bootstrap loads it
+    # right away); do not leave the summary showing a stale not-running state.
+    if [ "$SERVICE_WAS_RUNNING" != 1 ]; then
+      check_service
+    fi
+    return 0
+  fi
+  AUTOSTART_STATUS="could not register"
+  warn "could not register the login service; run: $TARGET autostart install"
+}
+
+autostart_plan() {
+  if [ "${GRETONG_NO_AUTOSTART:-0}" = "1" ]; then
+    AUTOSTART_STATUS="skipped"
+    return 0
+  fi
+  local out first
+  AUTOSTART_STATUS="would start at login"
+  if [ -x "$TARGET" ]; then
+    out=$("$TARGET" autostart status 2>/dev/null || true)
+    first=$(printf '%s\n' "$out" | sed -n '1p' | tr -d '\r')
+    case "$first" in
+      "autostart: installed"*) AUTOSTART_STATUS=${first#autostart: } ;;
+    esac
+  fi
 }
 
 start_service() {
@@ -612,9 +654,61 @@ warp_device_field() {
   sed -n "s/^$2=//p" "$1" 2>/dev/null | head -1
 }
 
+# Resolves the peer name to a bounded list of IPv4 edge addresses, comma joined.
+warp_resolve_edge_ips() {
+  local host out
+  host=$1
+  [ -n "$host" ] || return 0
+  out=""
+  if have dig; then
+    out=$( (dig +short +time=2 +tries=1 A "$host" 2>/dev/null || true) | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -8 )
+  fi
+  if [ -z "$out" ] && have host; then
+    out=$( (host -W 2 "$host" 2>/dev/null || host "$host" 2>/dev/null || true) | awk '/has address/ { print $4 }' | head -8 )
+  fi
+  if [ -z "$out" ] && have getent; then
+    out=$(getent ahostsv4 "$host" 2>/dev/null | awk '{ print $1 }' | head -8)
+  fi
+  printf '%s\n' "$out" | awk 'NF' | tr '\n' ',' | sed 's/,$//'
+}
+
+# Picks a random edge endpoint ip:port from a saved device, with name and 2408 fallbacks.
+warp_pick_endpoint() {
+  local dev host ips ports ip port n r
+  dev=$1
+  host=$(warp_device_field "$dev" endpointHost)
+  ips=$(warp_device_field "$dev" endpointIps)
+  ports=$(warp_device_field "$dev" endpointPorts)
+  [ -n "$host" ] || host="engage.cloudflareclient.com:2408"
+  case "$host" in
+    *:*) host=${host%:*} ;;
+  esac
+  ip=""
+  if [ -n "$ips" ]; then
+    n=$(printf '%s\n' "$ips" | tr ',' '\n' | awk 'NF { c++ } END { print c + 0 }')
+    if [ "$n" -gt 0 ]; then
+      r=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' ')
+      case "$r" in ''|*[!0-9]*) r=$$ ;; esac
+      ip=$(printf '%s\n' "$ips" | tr ',' '\n' | awk -v r="$r" 'NF { a[++i]=$0 } END { print a[(r % i) + 1] }')
+    fi
+  fi
+  [ -n "$ip" ] || ip="$host"
+  port=""
+  if [ -n "$ports" ]; then
+    n=$(printf '%s\n' "$ports" | tr ',' '\n' | awk 'NF { c++ } END { print c + 0 }')
+    if [ "$n" -gt 0 ]; then
+      r=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' ')
+      case "$r" in ''|*[!0-9]*) r=$$ ;; esac
+      port=$(printf '%s\n' "$ports" | tr ',' '\n' | awk -v r="$r" 'NF { a[++i]=$0 } END { print a[(r % i) + 1] }')
+    fi
+  fi
+  case "$port" in ''|*[!0-9]*) port=2408 ;; esac
+  printf '%s:%s\n' "$ip" "$port"
+}
+
 # Registers one anonymous free tunnel device unless this slot already has one.
 warp_register() {
-  local slot dev resp code attempt wait tos body peer v4 v6 max_attempts
+  local slot dev resp code attempt wait tos body peer v4 v6 max_attempts raw addr ep keyback id token acct acctid host ports ips
   slot=$1
   dev="$WARP_DIR/device-$slot.txt"
   if [ -f "$dev" ] && [ -n "$(warp_device_field "$dev" priv)" ] && [ -n "$(warp_device_field "$dev" peer)" ] && [ -n "$(warp_device_field "$dev" v4)" ]; then
@@ -631,10 +725,30 @@ warp_register() {
       -H "CF-Client-Version: a-6.11-2223" -H "User-Agent: okhttp/3.12.1" -H "Content-Type: application/json" \
       --data "$body" 2>/dev/null || true)
     if [ "$code" = 200 ]; then
-      peer=$(tr ',' '\n' < "$resp" | grep -m1 '"public_key":"' | sed 's/.*"public_key":"\([^"]*\)".*/\1/')
-      v4=$(tr ',' '\n' < "$resp" | grep -m1 '"addresses"' | sed 's/.*"v4":"\([^"]*\)".*/\1/')
-      v6=$(tr ',' '\n' < "$resp" | awk '/"addresses"/{ getline; print; exit }' | sed 's/.*"v6":"\([^"]*\)".*/\1/')
+      raw=$(tr -d '\r\n' < "$resp" 2>/dev/null || true)
+      addr=$(printf '%s' "$raw" | grep -oE '"addresses"[[:space:]]*:[[:space:]]*\{[^}]*\}' | head -1 || true)
+      ep=$(printf '%s' "$raw" | grep -oE '"endpoint"[[:space:]]*:[[:space:]]*\{[^}]*\}' | head -1 || true)
+      peer=$(printf '%s' "$raw" | grep -oE '"public_key"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+      v4=$(printf '%s' "$addr" | grep -oE '"v4"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+      v6=$(printf '%s' "$addr" | grep -oE '"v6"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+      keyback=$(printf '%s' "$raw" | grep -oE '"key"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+      if [ -n "$keyback" ] && [ "$keyback" != "$WP_PUB" ]; then
+        say "  exit route $slot/$WARP_SLOTS: registration stored a different key"
+        break
+      fi
       if [ -n "$peer" ] && [ -n "$v4" ]; then
+        id=$(printf '%s' "$raw" | grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+        token=$(printf '%s' "$raw" | grep -oE '"token"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+        acct=$(printf '%s' "$raw" | grep -oE '"account"[[:space:]]*:[[:space:]]*\{[^}]*\}' | head -1 || true)
+        acctid=$(printf '%s' "$acct" | grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+        host=$(printf '%s' "$ep" | grep -oE '"host"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+        case "$host" in
+          *:*) host=${host%:*} ;;
+        esac
+        [ -n "$host" ] || host="engage.cloudflareclient.com"
+        ports=$(printf '%s' "$ep" | grep -oE '"ports"[[:space:]]*:[[:space:]]*\[[^]]*\]' | head -1 | sed 's/.*\[//; s/\].*//' | tr -d '[:space:]' || true)
+        case "$ports" in ''|*[!0-9,]*) ports="" ;; esac
+        ips=$(warp_resolve_edge_ips "$host")
         (
           umask 077
           {
@@ -642,8 +756,14 @@ warp_register() {
             printf 'peer=%s\n' "$peer"
             printf 'v4=%s\n' "$v4"
             printf 'v6=%s\n' "$v6"
-          } > "$dev"
-        )
+            printf 'deviceId=%s\n' "$id"
+            printf 'token=%s\n' "$token"
+            printf 'accountId=%s\n' "$acctid"
+            printf 'endpointHost=%s\n' "$host"
+            printf 'endpointIps=%s\n' "$ips"
+            printf 'endpointPorts=%s\n' "$ports"
+          } > "$dev.tmp.$$"
+        ) && mv -f "$dev.tmp.$$" "$dev"
         rm -f "$resp"
         return 0
       fi
@@ -670,12 +790,13 @@ warp_register() {
     attempt=$((attempt + 1))
   done
   rm -f "$resp"
+  rm -f "$dev.tmp.$$" 2>/dev/null || true
   return 1
 }
 
 # Writes one wireproxy config for a slot, binding its SOCKS5 listener on loopback.
 warp_write_conf() {
-  local slot port dev conf priv peer v4 v6
+  local slot port dev conf priv peer v4 v6 endpoint tmp
   slot=$1
   port=$2
   dev="$WARP_DIR/device-$slot.txt"
@@ -687,6 +808,8 @@ warp_write_conf() {
   if [ -z "$priv" ] || [ -z "$peer" ] || [ -z "$v4" ]; then
     return 1
   fi
+  endpoint=$(warp_pick_endpoint "$dev")
+  tmp="$conf.tmp.$$"
   (
     umask 077
     {
@@ -702,13 +825,13 @@ warp_write_conf() {
       printf '[Peer]\n'
       printf 'PublicKey = %s\n' "$peer"
       printf 'AllowedIPs = 0.0.0.0/0, ::/0\n'
-      printf 'Endpoint = engage.cloudflareclient.com:2408\n'
+      printf 'Endpoint = %s\n' "$endpoint"
       printf 'PersistentKeepalive = 25\n'
       printf '\n'
       printf '[Socks5]\n'
       printf 'BindAddress = 127.0.0.1:%s\n' "$port"
-    } > "$conf"
-  )
+    } > "$tmp"
+  ) && mv -f "$tmp" "$conf"
 }
 
 # Reads the SOCKS5 port of one wireproxy config.
@@ -822,6 +945,13 @@ port_open() {
   fi
   return 1
 }
+if [ -x "$DIR/topup.sh" ]; then
+  if command -v nohup >/dev/null 2>&1; then
+    nohup "$DIR/topup.sh" >>"$DIR/topup.log" 2>&1 </dev/null &
+  else
+    "$DIR/topup.sh" >>"$DIR/topup.log" 2>&1 </dev/null &
+  fi
+fi
 for conf in "$DIR"/proxy-*.conf; do
   [ -f "$conf" ] || continue
   port=$(port_of "$conf")
@@ -850,6 +980,1131 @@ done
 exit 0
 EOF
   chmod 755 "$path" 2>/dev/null || true
+}
+
+# Writes the background launcher that fills exit-route slots Cloudflare rate
+# limited at install time, rewriting the proxy file as each route comes up.
+warp_write_topup() {
+  local path tmp
+  path="$WARP_DIR/topup.sh"
+  tmp="$path.tmp.$$"
+  {
+    printf '#!/bin/sh\n'
+    printf '# Retries local exit routes Cloudflare rate limited at install time.\n'
+    printf "SLOTS=%s\n" "$WARP_SLOTS"
+    printf "MARK='%s'\n" "$PROXIES_MARK"
+    cat <<'EOF'
+set -eu
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BIN="$DIR/wireproxy"
+PROXIES="$DIR/../proxies.txt"
+[ -x "$BIN" ] || exit 0
+LOCK="$DIR/topup.lock"
+if [ -d "$LOCK" ]; then
+  old=$(cat "$LOCK/pid" 2>/dev/null || true)
+  if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then exit 0; fi
+  rm -rf "$LOCK"
+fi
+mkdir "$LOCK" 2>/dev/null || exit 0
+printf '%s\n' "$$" > "$LOCK/pid"
+trap 'rm -rf "$LOCK" 2>/dev/null || true' EXIT INT TERM HUP
+LOG="$DIR/topup.log"
+RATE_LIMITED=0
+log() {
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG" 2>/dev/null || true
+}
+port_of() { sed -n 's/^BindAddress = 127\.0\.0\.1://p' "$1" 2>/dev/null | head -1; }
+port_open() {
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1 && return 0
+    return 1
+  fi
+  if command -v nc >/dev/null 2>&1; then
+    nc -z 127.0.0.1 "$1" >/dev/null 2>&1 && return 0
+    return 1
+  fi
+  return 1
+}
+pick_port() {
+  i=0
+  while [ "$i" -lt 60 ]; do
+    p=$(( 40000 + ( $(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' ') % 20000 ) ))
+    case "$p" in
+      ''|*[!0-9]*) p=$(( 40000 + $$ % 20000 )) ;;
+    esac
+    if ! port_open "$p"; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+field() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -1; }
+resolve_edge_ips() {
+  host=$1
+  [ -n "$host" ] || return 0
+  out=""
+  if command -v dig >/dev/null 2>&1; then
+    out=$( (dig +short +time=2 +tries=1 A "$host" 2>/dev/null || true) | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -8 )
+  fi
+  if [ -z "$out" ] && command -v host >/dev/null 2>&1; then
+    out=$( (host -W 2 "$host" 2>/dev/null || host "$host" 2>/dev/null || true) | awk '/has address/ { print $4 }' | head -8 )
+  fi
+  if [ -z "$out" ] && command -v getent >/dev/null 2>&1; then
+    out=$(getent ahostsv4 "$host" 2>/dev/null | awk '{ print $1 }' | head -8)
+  fi
+  printf '%s\n' "$out" | awk 'NF' | tr '\n' ',' | sed 's/,$//'
+}
+pick_endpoint() {
+  dev=$1
+  host=$(field "$dev" endpointHost)
+  ips=$(field "$dev" endpointIps)
+  ports=$(field "$dev" endpointPorts)
+  [ -n "$host" ] || host="engage.cloudflareclient.com:2408"
+  case "$host" in
+    *:*) host=${host%:*} ;;
+  esac
+  ip=""
+  if [ -n "$ips" ]; then
+    n=$(printf '%s\n' "$ips" | tr ',' '\n' | awk 'NF { c++ } END { print c + 0 }')
+    if [ "$n" -gt 0 ]; then
+      r=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' ')
+      case "$r" in ''|*[!0-9]*) r=$$ ;; esac
+      ip=$(printf '%s\n' "$ips" | tr ',' '\n' | awk -v r="$r" 'NF { a[++i]=$0 } END { print a[(r % i) + 1] }')
+    fi
+  fi
+  [ -n "$ip" ] || ip="$host"
+  port=""
+  if [ -n "$ports" ]; then
+    n=$(printf '%s\n' "$ports" | tr ',' '\n' | awk 'NF { c++ } END { print c + 0 }')
+    if [ "$n" -gt 0 ]; then
+      r=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' ')
+      case "$r" in ''|*[!0-9]*) r=$$ ;; esac
+      port=$(printf '%s\n' "$ports" | tr ',' '\n' | awk -v r="$r" 'NF { a[++i]=$0 } END { print a[(r % i) + 1] }')
+    fi
+  fi
+  case "$port" in ''|*[!0-9]*) port=2408 ;; esac
+  printf '%s:%s\n' "$ip" "$port"
+}
+live_slot() {
+  conf="$DIR/proxy-$1.conf"
+  [ -f "$conf" ] || return 1
+  p=$(port_of "$conf")
+  [ -n "$p" ] && port_open "$p"
+}
+register_once() {
+  slot=$1
+  RATE_LIMITED=0
+  work="$LOCK/key"
+  rm -f "$work.der" "$work.bin" "$work.pub.der" "$work.pub.bin" "$work.resp"
+  openssl genpkey -algorithm X25519 -outform DER -out "$work.der" 2>/dev/null || return 1
+  tail -c 32 "$work.der" > "$work.bin" 2>/dev/null || return 1
+  openssl pkey -inform DER -in "$work.der" -pubout -outform DER -out "$work.pub.der" 2>/dev/null || return 1
+  tail -c 32 "$work.pub.der" > "$work.pub.bin" 2>/dev/null || return 1
+  priv=$(base64 < "$work.bin" | tr -d '\n')
+  pub=$(base64 < "$work.pub.bin" | tr -d '\n')
+  tos=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+  body=$(printf '{"key":"%s","install_id":"","fcm_token":"","tos":"%s","model":"PC","serial_number":"","locale":"en_US"}' "$pub" "$tos")
+  code=$(curl -sS --max-time 25 -o "$work.resp" -w '%{http_code}' -X POST "https://api.cloudflareclient.com/v0a2158/reg" \
+    -H "CF-Client-Version: a-6.11-2223" -H "User-Agent: okhttp/3.12.1" -H "Content-Type: application/json" \
+    --data "$body" 2>/dev/null || true)
+  if [ "$code" = 429 ]; then RATE_LIMITED=1; fi
+  [ "$code" = 200 ] || { rm -f "$work.resp"; return 1; }
+  raw=$(tr -d '\r\n' < "$work.resp" 2>/dev/null || true)
+  addr=$(printf '%s' "$raw" | grep -oE '"addresses"[[:space:]]*:[[:space:]]*\{[^}]*\}' | head -1 || true)
+  ep=$(printf '%s' "$raw" | grep -oE '"endpoint"[[:space:]]*:[[:space:]]*\{[^}]*\}' | head -1 || true)
+  peer=$(printf '%s' "$raw" | grep -oE '"public_key"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  v4=$(printf '%s' "$addr" | grep -oE '"v4"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  v6=$(printf '%s' "$addr" | grep -oE '"v6"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  keyback=$(printf '%s' "$raw" | grep -oE '"key"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  rm -f "$work.resp"
+  if [ -n "$keyback" ] && [ "$keyback" != "$pub" ]; then return 1; fi
+  [ -n "$peer" ] && [ -n "$v4" ] || return 1
+  id=$(printf '%s' "$raw" | grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  token=$(printf '%s' "$raw" | grep -oE '"token"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  acct=$(printf '%s' "$raw" | grep -oE '"account"[[:space:]]*:[[:space:]]*\{[^}]*\}' | head -1 || true)
+  acctid=$(printf '%s' "$acct" | grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  host=$(printf '%s' "$ep" | grep -oE '"host"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  case "$host" in
+    *:*) host=${host%:*} ;;
+  esac
+  [ -n "$host" ] || host="engage.cloudflareclient.com"
+  ports=$(printf '%s' "$ep" | grep -oE '"ports"[[:space:]]*:[[:space:]]*\[[^]]*\]' | head -1 | sed 's/.*\[//; s/\].*//' | tr -d '[:space:]' || true)
+  case "$ports" in ''|*[!0-9,]*) ports="" ;; esac
+  ips=$(resolve_edge_ips "$host")
+  dev="$DIR/device-$slot.txt"
+  (
+    umask 077
+    {
+      printf 'priv=%s\n' "$priv"
+      printf 'peer=%s\n' "$peer"
+      printf 'v4=%s\n' "$v4"
+      printf 'v6=%s\n' "$v6"
+      printf 'deviceId=%s\n' "$id"
+      printf 'token=%s\n' "$token"
+      printf 'accountId=%s\n' "$acctid"
+      printf 'endpointHost=%s\n' "$host"
+      printf 'endpointIps=%s\n' "$ips"
+      printf 'endpointPorts=%s\n' "$ports"
+    } > "$dev.tmp.$$"
+  ) && mv -f "$dev.tmp.$$" "$dev"
+}
+start_slot() {
+  slot=$1
+  dev="$DIR/device-$slot.txt"
+  conf="$DIR/proxy-$slot.conf"
+  [ -f "$dev" ] || return 1
+  priv=$(field "$dev" priv)
+  peer=$(field "$dev" peer)
+  v4=$(field "$dev" v4)
+  v6=$(field "$dev" v6)
+  if [ -z "$priv" ] || [ -z "$peer" ] || [ -z "$v4" ]; then return 1; fi
+  if live_slot "$slot"; then return 0; fi
+  p=$(pick_port) || return 1
+  endpoint=$(pick_endpoint "$dev")
+  tmp="$conf.tmp.$$"
+  (
+    umask 077
+    {
+      printf '[Interface]\n'
+      printf 'PrivateKey = %s\n' "$priv"
+      if [ -n "$v6" ]; then
+        printf 'Address = %s/32, %s/128\n' "$v4" "$v6"
+      else
+        printf 'Address = %s/32\n' "$v4"
+      fi
+      printf 'DNS = 1.1.1.1\n\n'
+      printf '[Peer]\n'
+      printf 'PublicKey = %s\n' "$peer"
+      printf 'AllowedIPs = 0.0.0.0/0, ::/0\n'
+      printf 'Endpoint = %s\n' "$endpoint"
+      printf 'PersistentKeepalive = 25\n\n'
+      printf '[Socks5]\n'
+      printf 'BindAddress = 127.0.0.1:%s\n' "$p"
+    } > "$tmp"
+  ) || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
+  if command -v nohup >/dev/null 2>&1; then
+    nohup "$BIN" -c "$conf" -s >>"$DIR/tunnel.log" 2>&1 </dev/null &
+  else
+    "$BIN" -c "$conf" -s >>"$DIR/tunnel.log" 2>&1 </dev/null &
+  fi
+  pid=$!
+  printf '%s\n' "$pid" > "${conf%.conf}.pid"
+  i=0
+  while [ "$i" -lt 40 ]; do
+    if ! kill -0 "$pid" 2>/dev/null; then break; fi
+    if port_open "$p"; then return 0; fi
+    sleep 0.2 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+  kill "$pid" 2>/dev/null || true
+  rm -f "$conf"
+  return 1
+}
+write_proxies() {
+  if [ -s "$PROXIES" ]; then
+    head -1 "$PROXIES" 2>/dev/null | grep -Fqx "$MARK" || return 0
+  fi
+  tmp="$PROXIES.tmp.$$"
+  (
+    umask 077
+    printf '%s\n' "$MARK"
+    slot=1
+    while [ "$slot" -le "$SLOTS" ]; do
+      conf="$DIR/proxy-$slot.conf"
+      if [ -f "$conf" ]; then
+        p=$(port_of "$conf")
+        if [ -n "$p" ] && port_open "$p"; then
+          printf 'socks5h://127.0.0.1:%s\n' "$p"
+        fi
+      fi
+      slot=$((slot + 1))
+    done
+  ) > "$tmp" || { rm -f "$tmp"; return 1; }
+  count=$(grep -c '^socks5h://' "$tmp" 2>/dev/null || true)
+  if [ "$count" = 0 ]; then
+    rm -f "$tmp"
+    return 1
+  fi
+  mv -f "$tmp" "$PROXIES"
+}
+missing_count() {
+  m=0
+  slot=1
+  while [ "$slot" -le "$SLOTS" ]; do
+    live_slot "$slot" || m=$((m + 1))
+    slot=$((slot + 1))
+  done
+  printf '%s\n' "$m"
+}
+backoff() {
+  case "$1" in
+    0) printf '30\n' ;;
+    1) printf '60\n' ;;
+    2) printf '120\n' ;;
+    3) printf '300\n' ;;
+    4) printf '600\n' ;;
+    *) printf '900\n' ;;
+  esac
+}
+step=0
+log "watching for missing exit routes"
+while :; do
+  left=$(missing_count)
+  if [ "$left" -eq 0 ]; then break; fi
+  brought=0
+  rate=0
+  slot=1
+  while [ "$slot" -le "$SLOTS" ]; do
+    if ! live_slot "$slot"; then
+      if start_slot "$slot"; then
+        brought=1
+        write_proxies || true
+        log "route $slot/$SLOTS up on 127.0.0.1:$(port_of "$DIR/proxy-$slot.conf")"
+      elif [ "$rate" = 0 ]; then
+        if register_once "$slot"; then
+          if start_slot "$slot"; then
+            brought=1
+            write_proxies || true
+            log "route $slot/$SLOTS registered and up on 127.0.0.1:$(port_of "$DIR/proxy-$slot.conf")"
+          fi
+        elif [ "$RATE_LIMITED" = 1 ]; then
+          rate=1
+        fi
+      fi
+    fi
+    slot=$((slot + 1))
+  done
+  left=$(missing_count)
+  if [ "$left" -eq 0 ]; then break; fi
+  if [ "$rate" = 1 ]; then
+    # A Cloudflare 429 is a short shared window: retry often and never back off
+    # far, so a route comes up as soon as the window reopens.
+    wait=15
+  else
+    if [ "$brought" = 1 ]; then step=0; fi
+    wait=$(backoff "$step")
+    if [ "$step" -lt 5 ]; then step=$((step + 1)); fi
+  fi
+  log "$left route(s) still down; retrying in ${wait}s"
+  sleep "$wait" 2>/dev/null || sleep 60
+done
+write_proxies || true
+log "all $SLOTS exit routes are up"
+EOF
+  } > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  chmod 755 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$path" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  return 0
+}
+
+# Writes the exit route rotation script used when a provider cap is reached.
+warp_write_rotate() {
+  local path tmp
+  path="$WARP_DIR/rotate.sh"
+  tmp="$path.tmp.$$"
+  {
+    cat <<'EOF'
+#!/bin/sh
+# Rotates one local exit route to a fresh egress network when a provider cap is reached.
+set -u
+
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BIN="$DIR/wireproxy"
+LOG="$DIR/rotate.log"
+BURN="$DIR/warp-burned.json"
+BLOCKED="$DIR/warp-reg-blocked-until"
+LOCK="$DIR/warp-register.lock"
+WARP_HOPS_MAX=3
+BURN_TTL=1800000
+BURN_KEEP=500
+LOCK_HELD=0
+SLOT=""
+DEVFILE=""
+PORT="${1:-}"
+BURNED="${2:-}"
+
+log() {
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG" 2>/dev/null || true
+}
+
+case "$PORT" in
+  ''|*[!0-9]*)
+    log "invalid port: $PORT"
+    exit 1
+    ;;
+esac
+
+now_ms() {
+  printf '%s\n' $(( $(date +%s) * 1000 ))
+}
+
+rand() {
+  r_max=$1
+  [ "$r_max" -gt 0 ] 2>/dev/null || r_max=1
+  r_val=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' ')
+  case "$r_val" in ''|*[!0-9]*) r_val=$$ ;; esac
+  printf '%s\n' $(( r_val % r_max ))
+}
+
+sleep_ms() {
+  sm_ms=$1
+  [ "$sm_ms" -gt 0 ] 2>/dev/null || return 0
+  sm_s=$(( (sm_ms + 999) / 1000 ))
+  sleep "$sm_s" 2>/dev/null || sleep 1
+}
+
+field() {
+  fd_file=$1
+  fd_key=$2
+  sed -n "s/^$fd_key=//p" "$fd_file" 2>/dev/null | head -1
+}
+
+net_key() {
+  nk_ip=${1:-}
+  [ -n "$nk_ip" ] || return 0
+  printf '%s\n' "$nk_ip" | awk '
+    function net_key(ip,   n, head, tail, nh, nt, h, t, full, i, z, cnt, out, x) {
+      if (ip == "") return "";
+      if (index(ip, ":") == 0) return ip;
+      n = index(ip, "::");
+      if (n > 0) {
+        head = substr(ip, 1, n - 1);
+        tail = substr(ip, n + 2);
+        nh = (head == "") ? 0 : split(head, h, ":");
+        nt = (tail == "") ? 0 : split(tail, t, ":");
+        z = 8 - nh - nt;
+        if (z < 0) z = 0;
+        for (i = 1; i <= nh; i++) full[i] = h[i];
+        for (i = 1; i <= z; i++) full[nh + i] = "0";
+        for (i = 1; i <= nt; i++) full[nh + z + i] = t[i];
+        cnt = nh + z + nt;
+      } else {
+        cnt = split(ip, full, ":");
+      }
+      out = "";
+      for (i = 1; i <= 4 && i <= cnt; i++) {
+        x = tolower(full[i]);
+        sub(/^0+/, "", x);
+        if (x == "") x = "0";
+        out = out (i > 1 ? ":" : "") x;
+      }
+      return out;
+    }
+    { print net_key($0); }
+  '
+}
+
+burned_has() {
+  bh_key=${1:-}
+  [ -n "$bh_key" ] || return 1
+  [ -f "$BURN" ] || return 1
+  bh_now=$(now_ms)
+  awk -v k="$bh_key" -v now="$bh_now" -v ttl="$BURN_TTL" '
+    {
+      s = $0
+      needle = "\"" k "\":"
+      p = index(s, needle)
+      while (p > 0) {
+        rest = substr(s, p + length(needle))
+        if (match(rest, /^[0-9]+/)) {
+          at = substr(rest, 1, RLENGTH) + 0
+          if (now - at < ttl) { found = 1; exit }
+        }
+        s = substr(s, p + length(needle))
+        p = index(s, needle)
+      }
+    }
+    END { exit found ? 0 : 1 }
+  ' "$BURN" 2>/dev/null
+}
+
+burned_add() {
+  ba_key=${1:-}
+  [ -n "$ba_key" ] || return 0
+  ba_now=$(now_ms)
+  ba_tmp="$BURN.tmp.$$"
+  ba_raw=""
+  if [ -f "$BURN" ]; then
+    ba_raw=$(tr -d '\r\n' < "$BURN" 2>/dev/null | sed -n 's/.*"keys"[[:space:]]*:[[:space:]]*{//p' | sed 's/}[}[:space:]]*$//' | tr ',' '\n')
+  fi
+  printf '%s\n' "$ba_raw" | awk -v k="$ba_key" -v now="$ba_now" -v ttl="$BURN_TTL" -v keep="$BURN_KEEP" '
+    {
+      line = $0
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+      if (line == "") next
+      q = index(line, "\"")
+      if (q == 0) next
+      rest = substr(line, q + 1)
+      e = index(rest, "\"")
+      if (e == 0) next
+      key = substr(rest, 1, e - 1)
+      tail = substr(rest, e + 1)
+      if (tail !~ /^[[:space:]]*:[[:space:]]*[0-9]+/) next
+      sub(/^[[:space:]]*:[[:space:]]*/, "", tail)
+      at = tail + 0
+      if (now - at >= ttl) next
+      if (key == k) { seen = 1 }
+      if (!(key in m)) m[key] = at
+    }
+    END {
+      if (!seen) m[k] = now
+      n = 0
+      for (key in m) { n++; keys[n] = key; vals[n] = m[key] }
+      for (i = 2; i <= n; i++) {
+        kv = keys[i]; vv = vals[i]; j = i - 1
+        while (j >= 1 && vals[j] < vv) { keys[j+1] = keys[j]; vals[j+1] = vals[j]; j-- }
+        keys[j+1] = kv; vals[j+1] = vv
+      }
+      if (n > keep) n = keep
+      out = "{\"version\":2,\"keys\":{"
+      for (i = 1; i <= n; i++) {
+        out = out (i > 1 ? "," : "") "\"" keys[i] "\":" vals[i]
+      }
+      out = out "}}"
+      print out
+    }
+  ' > "$ba_tmp" 2>/dev/null
+  if [ -s "$ba_tmp" ]; then
+    mv -f "$ba_tmp" "$BURN" 2>/dev/null || rm -f "$ba_tmp" 2>/dev/null || true
+  else
+    rm -f "$ba_tmp" 2>/dev/null || true
+  fi
+}
+
+find_slot() {
+  for fs_conf in "$DIR"/proxy-*.conf; do
+    [ -f "$fs_conf" ] || continue
+    if grep -Fqx "BindAddress = 127.0.0.1:$PORT" "$fs_conf" 2>/dev/null; then
+      fs_name=$(basename "$fs_conf")
+      fs_name=${fs_name#proxy-}
+      fs_name=${fs_name%.conf}
+      printf '%s\n' "$fs_name"
+      return 0
+    fi
+  done
+  return 1
+}
+
+port_open() {
+  po_port=$1
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$po_port" -sTCP:LISTEN >/dev/null 2>&1 && return 0
+    return 1
+  fi
+  if command -v nc >/dev/null 2>&1; then
+    nc -z 127.0.0.1 "$po_port" >/dev/null 2>&1 && return 0
+    return 1
+  fi
+  return 1
+}
+
+keypair() {
+  kp_base="$DIR/.rotate-key.$$"
+  rm -f "$kp_base.der" "$kp_base.bin" "$kp_base.pub.der" "$kp_base.pub.bin" 2>/dev/null || true
+  if ! openssl genpkey -algorithm X25519 -outform DER -out "$kp_base.der" 2>/dev/null; then
+    rm -f "$kp_base.der" 2>/dev/null || true
+    return 1
+  fi
+  if ! tail -c 32 "$kp_base.der" > "$kp_base.bin" 2>/dev/null; then
+    rm -f "$kp_base.der" "$kp_base.bin" 2>/dev/null || true
+    return 1
+  fi
+  if ! openssl pkey -inform DER -in "$kp_base.der" -pubout -outform DER -out "$kp_base.pub.der" 2>/dev/null; then
+    rm -f "$kp_base.der" "$kp_base.bin" "$kp_base.pub.der" 2>/dev/null || true
+    return 1
+  fi
+  if ! tail -c 32 "$kp_base.pub.der" > "$kp_base.pub.bin" 2>/dev/null; then
+    rm -f "$kp_base.der" "$kp_base.bin" "$kp_base.pub.der" "$kp_base.pub.bin" 2>/dev/null || true
+    return 1
+  fi
+  KP_PRIV=$(base64 < "$kp_base.bin" | tr -d '\n')
+  KP_PUB=$(base64 < "$kp_base.pub.bin" | tr -d '\n')
+  rm -f "$kp_base.der" "$kp_base.bin" "$kp_base.pub.der" "$kp_base.pub.bin" 2>/dev/null || true
+  [ -n "$KP_PRIV" ] && [ -n "$KP_PUB" ]
+}
+
+resolve_edge_ips() {
+  re_host=$1
+  [ -n "$re_host" ] || return 0
+  re_out=""
+  if command -v dig >/dev/null 2>&1; then
+    re_out=$( (dig +short +time=2 +tries=1 A "$re_host" 2>/dev/null || true) | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -8 )
+  fi
+  if [ -z "$re_out" ] && command -v host >/dev/null 2>&1; then
+    re_out=$( (host -W 2 "$re_host" 2>/dev/null || host "$re_host" 2>/dev/null || true) | awk '/has address/ { print $4 }' | head -8 )
+  fi
+  if [ -z "$re_out" ] && command -v getent >/dev/null 2>&1; then
+    re_out=$(getent ahostsv4 "$re_host" 2>/dev/null | awk '{ print $1 }' | head -8)
+  fi
+  printf '%s\n' "$re_out" | awk 'NF' | tr '\n' ',' | sed 's/,$//'
+}
+
+pick_endpoint() {
+  pe_dev=$1
+  pe_host=$(field "$pe_dev" endpointHost)
+  pe_ips=$(field "$pe_dev" endpointIps)
+  pe_ports=$(field "$pe_dev" endpointPorts)
+  [ -n "$pe_host" ] || pe_host="engage.cloudflareclient.com:2408"
+  case "$pe_host" in
+    *:*) pe_host=${pe_host%:*} ;;
+  esac
+  pe_ip=""
+  if [ -n "$pe_ips" ]; then
+    pe_n=$(printf '%s\n' "$pe_ips" | tr ',' '\n' | awk 'NF { c++ } END { print c + 0 }')
+    if [ "$pe_n" -gt 0 ]; then
+      pe_r=$(rand "$pe_n")
+      pe_ip=$(printf '%s\n' "$pe_ips" | tr ',' '\n' | awk -v r="$pe_r" 'NF { a[++i]=$0 } END { print a[(r % i) + 1] }')
+    fi
+  fi
+  [ -n "$pe_ip" ] || pe_ip="$pe_host"
+  pe_port=""
+  if [ -n "$pe_ports" ]; then
+    pe_n=$(printf '%s\n' "$pe_ports" | tr ',' '\n' | awk 'NF { c++ } END { print c + 0 }')
+    if [ "$pe_n" -gt 0 ]; then
+      pe_r=$(rand "$pe_n")
+      pe_port=$(printf '%s\n' "$pe_ports" | tr ',' '\n' | awk -v r="$pe_r" 'NF { a[++i]=$0 } END { print a[(r % i) + 1] }')
+    fi
+  fi
+  case "$pe_port" in ''|*[!0-9]*) pe_port=2408 ;; esac
+  printf '%s:%s\n' "$pe_ip" "$pe_port"
+}
+
+stop_tunnel() {
+  st_pidf="$DIR/proxy-$SLOT.pid"
+  st_pid=""
+  if [ -f "$st_pidf" ]; then
+    st_pid=$(cat "$st_pidf" 2>/dev/null || true)
+  fi
+  case "$st_pid" in ''|*[!0-9]*) st_pid="" ;; esac
+  if [ -n "$st_pid" ]; then
+    st_cmd=$(ps -p "$st_pid" -o command= 2>/dev/null || true)
+    case "$st_cmd" in
+      *"proxy-$SLOT.conf"*) kill "$st_pid" 2>/dev/null || true ;;
+    esac
+  fi
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -f "wireproxy.*proxy-$SLOT.conf" 2>/dev/null || true
+  fi
+  rm -f "$st_pidf" 2>/dev/null || true
+  st_i=0
+  while [ "$st_i" -lt 20 ]; do
+    if ! port_open "$PORT"; then return 0; fi
+    sleep 0.25 2>/dev/null || sleep 1
+    st_i=$((st_i + 1))
+  done
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -9 -f "wireproxy.*proxy-$SLOT.conf" 2>/dev/null || true
+  fi
+  st_i=0
+  while [ "$st_i" -lt 10 ]; do
+    if ! port_open "$PORT"; then return 0; fi
+    sleep 0.25 2>/dev/null || sleep 1
+    st_i=$((st_i + 1))
+  done
+  return 0
+}
+
+start_tunnel() {
+  sn_conf="$DIR/proxy-$SLOT.conf"
+  sn_pidf="$DIR/proxy-$SLOT.pid"
+  [ -x "$BIN" ] || { log "tunnel client missing: $BIN"; return 1; }
+  sn_priv=$(field "$DEVFILE" priv)
+  sn_peer=$(field "$DEVFILE" peer)
+  sn_v4=$(field "$DEVFILE" v4)
+  sn_v6=$(field "$DEVFILE" v6)
+  if [ -z "$sn_priv" ] || [ -z "$sn_peer" ] || [ -z "$sn_v4" ]; then
+    log "saved device is incomplete"
+    return 1
+  fi
+  sn_endpoint=$(pick_endpoint "$DEVFILE")
+  sn_tmp="$sn_conf.tmp.$$"
+  (
+    umask 077
+    {
+      printf '[Interface]\n'
+      printf 'PrivateKey = %s\n' "$sn_priv"
+      if [ -n "$sn_v6" ]; then
+        printf 'Address = %s/32, %s/128\n' "$sn_v4" "$sn_v6"
+      else
+        printf 'Address = %s/32\n' "$sn_v4"
+      fi
+      printf 'DNS = 1.1.1.1\n'
+      printf '\n'
+      printf '[Peer]\n'
+      printf 'PublicKey = %s\n' "$sn_peer"
+      printf 'AllowedIPs = 0.0.0.0/0, ::/0\n'
+      printf 'Endpoint = %s\n' "$sn_endpoint"
+      printf 'PersistentKeepalive = 25\n'
+      printf '\n'
+      printf '[Socks5]\n'
+      printf 'BindAddress = 127.0.0.1:%s\n' "$PORT"
+    } > "$sn_tmp"
+  ) || { rm -f "$sn_tmp" 2>/dev/null || true; return 1; }
+  mv -f "$sn_tmp" "$sn_conf" || { rm -f "$sn_tmp" 2>/dev/null || true; return 1; }
+  if command -v nohup >/dev/null 2>&1; then
+    nohup "$BIN" -c "$sn_conf" -s >> "$DIR/tunnel.log" 2>&1 < /dev/null &
+  else
+    "$BIN" -c "$sn_conf" -s >> "$DIR/tunnel.log" 2>&1 < /dev/null &
+  fi
+  sn_pid=$!
+  printf '%s\n' "$sn_pid" > "$sn_pidf" 2>/dev/null || true
+  sn_i=0
+  while [ "$sn_i" -lt 40 ]; do
+    if ! kill -0 "$sn_pid" 2>/dev/null; then
+      break
+    fi
+    if port_open "$PORT"; then
+      log "tunnel up on 127.0.0.1:$PORT"
+      return 0
+    fi
+    sleep 0.25 2>/dev/null || sleep 1
+    sn_i=$((sn_i + 1))
+  done
+  stop_tunnel
+  log "the tunnel did not come up (see tunnel.log)"
+  return 1
+}
+
+parse_response() {
+  PR_PEER=""
+  PR_V4=""
+  PR_V6=""
+  PR_KEYBACK=""
+  PR_ID=""
+  PR_TOKEN=""
+  PR_ACCTID=""
+  PR_HOST=""
+  PR_PORTS=""
+  pr_raw=$(tr -d '\r\n' < "$1" 2>/dev/null || true)
+  [ -n "$pr_raw" ] || return 1
+  pr_addr=$(printf '%s' "$pr_raw" | grep -oE '"addresses"[[:space:]]*:[[:space:]]*\{[^}]*\}' | head -1 || true)
+  pr_ep=$(printf '%s' "$pr_raw" | grep -oE '"endpoint"[[:space:]]*:[[:space:]]*\{[^}]*\}' | head -1 || true)
+  PR_PEER=$(printf '%s' "$pr_raw" | grep -oE '"public_key"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  PR_V4=$(printf '%s' "$pr_addr" | grep -oE '"v4"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  PR_V6=$(printf '%s' "$pr_addr" | grep -oE '"v6"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  PR_KEYBACK=$(printf '%s' "$pr_raw" | grep -oE '"key"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  PR_ID=$(printf '%s' "$pr_raw" | grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  PR_TOKEN=$(printf '%s' "$pr_raw" | grep -oE '"token"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  pr_acct=$(printf '%s' "$pr_raw" | grep -oE '"account"[[:space:]]*:[[:space:]]*\{[^}]*\}' | head -1 || true)
+  PR_ACCTID=$(printf '%s' "$pr_acct" | grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  PR_HOST=$(printf '%s' "$pr_ep" | grep -oE '"host"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"//; s/"[[:space:]]*$//' || true)
+  case "$PR_HOST" in
+    *:*) PR_HOST=${PR_HOST%:*} ;;
+  esac
+  [ -n "$PR_HOST" ] || PR_HOST="engage.cloudflareclient.com"
+  PR_PORTS=$(printf '%s' "$pr_ep" | grep -oE '"ports"[[:space:]]*:[[:space:]]*\[[^]]*\]' | head -1 | sed 's/.*\[//; s/\].*//' | tr -d '[:space:]' || true)
+  case "$PR_PORTS" in ''|*[!0-9,]*) PR_PORTS="2408" ;; esac
+  [ -n "$PR_PEER" ] && [ -n "$PR_V4" ]
+}
+
+write_device() {
+  wd_priv=$1
+  wd_peer=$2
+  wd_v4=$3
+  wd_v6=$4
+  wd_id=$5
+  wd_token=$6
+  wd_acct=$7
+  wd_host=$8
+  wd_ips=$9
+  wd_ports=${10}
+  wd_tmp="$DEVFILE.tmp.$$"
+  (
+    umask 077
+    {
+      printf 'priv=%s\n' "$wd_priv"
+      printf 'peer=%s\n' "$wd_peer"
+      printf 'v4=%s\n' "$wd_v4"
+      printf 'v6=%s\n' "$wd_v6"
+      printf 'deviceId=%s\n' "$wd_id"
+      printf 'token=%s\n' "$wd_token"
+      printf 'accountId=%s\n' "$wd_acct"
+      printf 'endpointHost=%s\n' "$wd_host"
+      printf 'endpointIps=%s\n' "$wd_ips"
+      printf 'endpointPorts=%s\n' "$wd_ports"
+    } > "$wd_tmp"
+  ) || { rm -f "$wd_tmp" 2>/dev/null || true; return 1; }
+  mv -f "$wd_tmp" "$DEVFILE" || { rm -f "$wd_tmp" 2>/dev/null || true; return 1; }
+  return 0
+}
+
+device_valid() {
+  [ -f "$DEVFILE" ] || return 1
+  [ -n "$(field "$DEVFILE" priv)" ] && [ -n "$(field "$DEVFILE" peer)" ] && [ -n "$(field "$DEVFILE" v4)" ]
+}
+
+reg_blocked_until() {
+  rb_val=""
+  if [ -f "$BLOCKED" ]; then
+    rb_val=$(cat "$BLOCKED" 2>/dev/null || true)
+  fi
+  case "$rb_val" in ''|*[!0-9]*) rb_val=0 ;; esac
+  printf '%s\n' "$rb_val"
+}
+
+register_network() {
+  if ! command -v curl >/dev/null 2>&1; then
+    log "curl missing"
+    return 1
+  fi
+  if ! keypair; then
+    log "could not make a key pair"
+    return 1
+  fi
+  rn_tos=$(date -u +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
+  rn_body=$(printf '{"key":"%s","install_id":"","fcm_token":"","tos":"%s","model":"PC","serial_number":"","locale":"en_US"}' "$KP_PUB" "$rn_tos")
+  rn_resp="$DIR/.rotate-reg.$$"
+  rn_ok=0
+  rn_status=0
+  rn_attempt=0
+  while [ "$rn_attempt" -lt 6 ] && [ "$rn_ok" = 0 ]; do
+    rn_code=$(curl -sS --max-time 20 -o "$rn_resp" -w '%{http_code}' -X POST "https://api.cloudflareclient.com/v0a2158/reg" \
+      -H "CF-Client-Version: a-6.11-2223" -H "User-Agent: okhttp/3.12.1" -H "Content-Type: application/json" \
+      --data "$rn_body" 2>/dev/null || true)
+    case "$rn_code" in ''|*[!0-9]*) rn_status=0 ;; *) rn_status=$rn_code ;; esac
+    if [ "$rn_status" = 429 ]; then
+      printf '%s\n' $(( $(now_ms) + 60000 )) > "$BLOCKED" 2>/dev/null || true
+    fi
+    if [ "$rn_status" -ge 200 ] && [ "$rn_status" -lt 300 ]; then
+      if parse_response "$rn_resp"; then
+        if [ -z "$PR_KEYBACK" ] || [ "$PR_KEYBACK" = "$KP_PUB" ]; then
+          rn_ok=1
+          break
+        else
+          log "registration stored a different key"
+        fi
+      fi
+    fi
+    if [ "$rn_status" -ne 0 ] && [ "$rn_status" -lt 500 ] && [ "$rn_status" -ne 429 ]; then
+      break
+    fi
+    if [ "$rn_status" = 429 ]; then
+      rn_wait=$(( 2000 << rn_attempt ))
+      [ "$rn_wait" -gt 30000 ] && rn_wait=30000
+    else
+      rn_wait=$(( 1200 * (rn_attempt + 1) ))
+    fi
+    rn_wait=$(( rn_wait + $(rand 700) ))
+    sleep_ms "$rn_wait"
+    rn_attempt=$((rn_attempt + 1))
+  done
+  rm -f "$rn_resp" 2>/dev/null || true
+  if [ "$rn_ok" != 1 ]; then
+    log "registration failed: HTTP $rn_status"
+    return 1
+  fi
+  rn_host=$PR_HOST
+  rn_ports=$PR_PORTS
+  rn_ips=$(resolve_edge_ips "$rn_host")
+  if ! write_device "$KP_PRIV" "$PR_PEER" "$PR_V4" "$PR_V6" "$PR_ID" "$PR_TOKEN" "$PR_ACCTID" "$rn_host" "$rn_ips" "$rn_ports"; then
+    log "could not save the device"
+    return 1
+  fi
+  log "registered $PR_V4 via $rn_host"
+  return 0
+}
+
+refresh_key() {
+  rk_id=$(field "$DEVFILE" deviceId)
+  rk_token=$(field "$DEVFILE" token)
+  [ -n "$rk_id" ] && [ -n "$rk_token" ] || return 1
+  if ! command -v curl >/dev/null 2>&1; then
+    log "curl missing"
+    return 1
+  fi
+  if ! keypair; then
+    log "could not make a key pair"
+    return 1
+  fi
+  rk_resp="$DIR/.rotate-patch.$$"
+  rk_code=$(curl -sS --max-time 20 -o "$rk_resp" -w '%{http_code}' -X PATCH "https://api.cloudflareclient.com/v0a2158/reg/$rk_id" \
+    -H "CF-Client-Version: a-6.11-2223" -H "User-Agent: okhttp/3.12.1" -H "Content-Type: application/json" \
+    -H "Authorization: Bearer $rk_token" --data "$(printf '{"key":"%s"}' "$KP_PUB")" 2>/dev/null || true)
+  case "$rk_code" in ''|*[!0-9]*) rk_status=0 ;; *) rk_status=$rk_code ;; esac
+  if [ "$rk_status" -lt 200 ] || [ "$rk_status" -ge 300 ]; then
+    rm -f "$rk_resp" 2>/dev/null || true
+    log "key rotation refused: HTTP $rk_status"
+    return 1
+  fi
+  if ! parse_response "$rk_resp"; then
+    rm -f "$rk_resp" 2>/dev/null || true
+    log "key rotation failed: incomplete response"
+    return 1
+  fi
+  if [ -n "$PR_KEYBACK" ] && [ "$PR_KEYBACK" != "$KP_PUB" ]; then
+    rm -f "$rk_resp" 2>/dev/null || true
+    log "key rotation stored a different key"
+    return 1
+  fi
+  rk_newid=${PR_ID:-$rk_id}
+  rk_newtoken=${PR_TOKEN:-$rk_token}
+  rk_oldacct=$(field "$DEVFILE" accountId)
+  rk_newacct=${PR_ACCTID:-$rk_oldacct}
+  rk_host=$PR_HOST
+  rk_ports=$PR_PORTS
+  rk_ips=$(resolve_edge_ips "$rk_host")
+  if ! write_device "$KP_PRIV" "$PR_PEER" "$PR_V4" "$PR_V6" "$rk_newid" "$rk_newtoken" "$rk_newacct" "$rk_host" "$rk_ips" "$rk_ports"; then
+    rm -f "$rk_resp" 2>/dev/null || true
+    log "could not save the device"
+    return 1
+  fi
+  rm -f "$rk_resp" 2>/dev/null || true
+  log "keys rotated $PR_V4 via $rk_host"
+  return 0
+}
+
+release_lock() {
+  if [ "${LOCK_HELD:-0}" = 1 ]; then
+    rm -f "$LOCK" 2>/dev/null || true
+    LOCK_HELD=0
+  fi
+}
+
+await_register_turn() {
+  lk_until=$(( $(now_ms) + 45000 ))
+  while :; do
+    if [ "$(now_ms)" -ge "$lk_until" ]; then
+      return 0
+    fi
+    mkdir -p "$DIR" 2>/dev/null || true
+    lk_tmp="$LOCK.$$.$(now_ms)"
+    if ( umask 077; printf '%s\n' "$$" > "$lk_tmp" ) 2>/dev/null && ln "$lk_tmp" "$LOCK" 2>/dev/null; then
+      rm -f "$lk_tmp" 2>/dev/null || true
+      LOCK_HELD=1
+      return 0
+    fi
+    rm -f "$lk_tmp" 2>/dev/null || true
+    lk_holder=""
+    if [ -f "$LOCK" ]; then
+      lk_holder=$(cat "$LOCK" 2>/dev/null || true)
+    fi
+    case "$lk_holder" in
+      ''|*[!0-9]*)
+        rm -f "$LOCK" 2>/dev/null || true
+        sleep_ms 100
+        continue
+        ;;
+    esac
+    if [ "$lk_holder" != "$$" ]; then
+      if ! kill -0 "$lk_holder" 2>/dev/null; then
+        rm -f "$LOCK" 2>/dev/null || true
+        sleep_ms 100
+        continue
+      fi
+    fi
+    sleep_ms $(( 1000 + $(rand 500) ))
+  done
+}
+
+register_with_lock() {
+  if device_valid; then
+    return 0
+  fi
+  await_register_turn
+  if device_valid; then
+    release_lock
+    return 0
+  fi
+  register_network
+  rwl_rc=$?
+  release_lock
+  return $rwl_rc
+}
+
+replace_device() {
+  rp_backup=""
+  if [ -f "$DEVFILE" ]; then
+    rp_backup=$(cat "$DEVFILE" 2>/dev/null || true)
+  fi
+  rm -f "$DEVFILE" 2>/dev/null || true
+  if register_with_lock; then
+    return 0
+  fi
+  if [ -n "$rp_backup" ]; then
+    rp_tmp="$DEVFILE.tmp.$$"
+    if ( umask 077; printf '%s\n' "$rp_backup" > "$rp_tmp" ) 2>/dev/null && mv -f "$rp_tmp" "$DEVFILE" 2>/dev/null; then
+      :
+    else
+      rm -f "$rp_tmp" 2>/dev/null || true
+    fi
+  fi
+  return 1
+}
+
+egress_once() {
+  eg_port=$PORT
+  for eg_url in "https://icanhazip.com" "https://ifconfig.me/ip" "https://checkip.amazonaws.com"; do
+    eg_out=$(curl -s --max-time 8 --socks5-hostname "127.0.0.1:$eg_port" "$eg_url" 2>/dev/null || true)
+    eg_ip=$(printf '%s' "$eg_out" | tr -d ' \t\r\n')
+    [ -n "$eg_ip" ] || continue
+    if printf '%s' "$eg_ip" | grep -Eq '^[0-9a-fA-F:.]+$'; then
+      printf '%s\n' "$eg_ip" | tr 'A-F' 'a-f'
+      return 0
+    fi
+  done
+  return 1
+}
+
+egress() {
+  ew_until=$(( $(now_ms) + 20000 ))
+  while :; do
+    ew_ip=$(egress_once || true)
+    if [ -n "$ew_ip" ]; then
+      printf '%s\n' "$ew_ip"
+      return 0
+    fi
+    if [ "$(now_ms)" -ge "$ew_until" ]; then
+      return 1
+    fi
+    sleep_ms 1500
+  done
+}
+
+hop() {
+  h_attempt=$1
+  h_reached=$2
+  stop_tunnel
+  h_have=0
+  if device_valid; then
+    h_have=1
+  fi
+  h_done=0
+  if [ "$h_attempt" = 2 ] && [ "$h_have" = 1 ]; then
+    h_token=$(field "$DEVFILE" token)
+    h_devid=$(field "$DEVFILE" deviceId)
+    if [ -n "$h_token" ] && [ -n "$h_devid" ]; then
+      if refresh_key; then
+        h_done=1
+      fi
+    fi
+    if [ "$h_done" = 0 ] && [ -z "$h_token" ]; then
+      if [ "$(now_ms)" -ge "$(reg_blocked_until)" ]; then
+        if replace_device; then
+          h_done=1
+        else
+          log "could not gain a device token; keeping the saved device"
+        fi
+      fi
+    fi
+  fi
+  if [ "$h_done" = 0 ] && [ "$h_attempt" -ge 3 ] && [ "$h_reached" = 0 ] && [ "$h_have" = 1 ]; then
+    if [ "$(now_ms)" -lt "$(reg_blocked_until)" ]; then
+      log "registration is rate limited; keeping the saved device"
+      return 1
+    fi
+    if replace_device; then
+      h_done=1
+    else
+      log "could not replace the device; keeping the saved device"
+    fi
+  fi
+  if [ "$h_done" = 0 ]; then
+    if device_valid; then
+      :
+    else
+      if ! register_with_lock; then
+        return 1
+      fi
+    fi
+  fi
+  start_tunnel
+}
+
+if ! command -v openssl >/dev/null 2>&1; then
+  log "openssl missing"
+  exit 1
+fi
+if [ ! -x "$BIN" ]; then
+  log "tunnel client missing: $BIN"
+  exit 1
+fi
+SLOT=$(find_slot) || { log "no tunnel slot listens on 127.0.0.1:$PORT"; exit 1; }
+case "$SLOT" in
+  ''|*[!0-9]*)
+    log "invalid slot for 127.0.0.1:$PORT"
+    exit 1
+    ;;
+esac
+DEVFILE="$DIR/device-$SLOT.txt"
+
+trap 'release_lock' EXIT INT TERM HUP
+
+before=$(egress_once || true)
+if [ -z "$before" ]; then
+  before="$BURNED"
+fi
+if [ -n "$BURNED" ]; then
+  burned_add "$(net_key "$BURNED")"
+fi
+reached=0
+broken=0
+attempt=1
+while [ "$attempt" -le "$WARP_HOPS_MAX" ]; do
+  case "$attempt" in
+    1) how="new session" ;;
+    2) how="rotated keys" ;;
+    *) how="restart/reg" ;;
+  esac
+  log "hopping ($how, try $attempt/$WARP_HOPS_MAX, egress was ${before:-unknown})"
+  if ! hop "$attempt" "$reached"; then
+    break
+  fi
+  after=$(egress || true)
+  if [ -z "$after" ]; then
+    broken=1
+    log "the new connection did not come up"
+    attempt=$((attempt + 1))
+    continue
+  fi
+  reached=1
+  broken=0
+  if [ "$after" = "$before" ]; then
+    log "the egress did not move"
+    attempt=$((attempt + 1))
+    continue
+  fi
+  if [ "$attempt" -lt "$WARP_HOPS_MAX" ]; then
+    if [ -n "$BURNED" ] && [ "$after" = "$BURNED" ]; then
+      log "landed on the burned network"
+      attempt=$((attempt + 1))
+      continue
+    fi
+    key=$(net_key "$after")
+    if [ -n "$key" ] && burned_has "$key"; then
+      log "landed on a network that is already out of quota ($key); hopping again"
+      attempt=$((attempt + 1))
+      continue
+    fi
+  fi
+  log "rotated: ${before:-unknown} -> $after"
+  exit 0
+done
+if [ "$broken" = 1 ]; then
+  stop_tunnel
+  log "the tunnel was closed again because it was not passing any traffic"
+fi
+exit 1
+EOF
+  } > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  chmod 755 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$path" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  return 0
+}
+
+# Starts the background top-up launcher, detached from the install process.
+warp_spawn_topup() {
+  local path
+  path="$WARP_DIR/topup.sh"
+  [ -x "$path" ] || return 0
+  if have nohup; then
+    nohup "$path" >/dev/null 2>&1 < /dev/null &
+  else
+    "$path" >/dev/null 2>&1 < /dev/null &
+  fi
+  return 0
 }
 
 # Writes ~/.gretong/proxies.txt from the live local tunnels. An existing file
@@ -931,25 +2186,31 @@ provision_proxies() {
   if [ "$skipped" -gt 0 ]; then
     say "  $skipped local exit route(s) skipped after Cloudflare rate limit (HTTP 429)"
   fi
+  warp_write_up
+  warp_write_topup || true
+  warp_write_rotate || true
   if [ "$ok" = 0 ]; then
     if [ "$WARP_RATE_LIMITED" = 1 ]; then
-      ROUTES_STATUS="unavailable (Cloudflare rate limit HTTP 429)"
-      warn "Cloudflare is rate limiting new exit routes from this network; run the installer again later to add them"
+      ROUTES_STATUS="unavailable (Cloudflare rate limit HTTP 429; adding routes automatically)"
+      warn "Cloudflare is rate limiting new exit routes from this network; gretong adds them automatically in the background"
     else
       ROUTES_STATUS="none (direct connection)"
       warn "no local exit route could be started; farming will use a direct connection"
     fi
+    warp_spawn_topup
     return 0
   fi
-  warp_write_up
   if write_proxies_file; then
     if [ "$skipped" -gt 0 ]; then
-      ROUTES_STATUS="$ok local tunnels ($skipped skipped: rate limited)"
+      ROUTES_STATUS="$ok local tunnels ($skipped pending, added automatically)"
     else
       ROUTES_STATUS="$ok local tunnels"
     fi
   else
     ROUTES_STATUS="$ok local tunnels (kept existing $(display "$PROXIES_FILE"))"
+  fi
+  if [ "$ok" -lt "$WARP_SLOTS" ]; then
+    warp_spawn_topup
   fi
 }
 
@@ -1002,6 +2263,7 @@ print_summary() {
   row "PATH" "$PATH_STATUS"
   if [ -n "$ROUTES_STATUS" ]; then row "Routes" "$ROUTES_STATUS"; fi
   row "Service" "$SERVICE_STATUS"
+  if [ -n "$AUTOSTART_STATUS" ]; then row "Autostart" "$AUTOSTART_STATUS"; fi
   if [ -n "$VERSION_LINE" ]; then row "Version" "$VERSION_LINE"; fi
   printf '\n'
 }
@@ -1038,6 +2300,7 @@ main() {
     READ_ONLY=1
     ROUTES_STATUS="would provision $WARP_SLOTS local tunnels"
     check_service
+    autostart_plan
     path_plan
     if [ "$MODE" = check ]; then
       check_download
@@ -1053,6 +2316,11 @@ main() {
   fi
 
   TMP=$(mktemp -d "${TMPDIR:-/tmp}/gretong.XXXXXX") || die "could not create a temporary directory"
+  if [ "$MODE" = provision ]; then
+    provision_proxies
+    printf 'Routes: %s\n' "${ROUTES_STATUS:-unknown}"
+    exit 0
+  fi
   local file
   file="$TMP/$ASSET"
 
@@ -1081,6 +2349,7 @@ Manual download: https://github.com/$REPO/releases/latest"
   prepare_store
   provision_proxies
   start_service
+  autostart_install
   add_path
 
   print_summary

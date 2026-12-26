@@ -17,6 +17,7 @@ param(
   [string]$Tag = '',
   [switch]$Check,
   [switch]$DryRun,
+  [switch]$Provision,
   [switch]$Help
 )
 
@@ -50,6 +51,7 @@ $Checksum = ''
 $VersionLine = ''
 $PathStatus = ''
 $ServiceStatus = 'not running'
+$AutostartStatus = ''
 $ServiceWasRunning = $false
 $DownloadStatus = ''
 $DownloadOk = $false
@@ -67,14 +69,15 @@ function Show-Usage {
 gretong installer
 
 Usage:
-  install.cmd [--tag <tag>] [--check] [--dry-run] [--help]
-  powershell -File install.ps1 [-Tag <tag>] [-Check] [-DryRun] [-Help]
+  install.cmd [--tag <tag>] [--check] [--dry-run] [--provision] [--help]
+  powershell -File install.ps1 [-Tag <tag>] [-Check] [-DryRun] [-Provision] [-Help]
 
 Options:
-  --tag, -Tag <tag>   Install a specific release (for example v1.0.0)
-  --check, -Check     Report what would happen; no changes, no download
-  --dry-run, -DryRun  Print the install plan; no changes, no download
-  --help, -Help       Show this help
+  --tag, -Tag <tag>       Install a specific release (for example v1.0.0)
+  --check, -Check         Report what would happen; no changes, no download
+  --dry-run, -DryRun      Print the install plan; no changes, no download
+  --provision, -Provision Rebuild local exit routes only; no binary install
+  --help, -Help           Show this help
 
 Downloads from:
   https://github.com/$Repo/releases
@@ -262,6 +265,45 @@ function Start-ServiceIfWasRunning {
   Write-Warning "could not restart the service; run: $Target start"
 }
 
+function Set-Autostart {
+  if ($env:GRETONG_NO_AUTOSTART -eq '1') {
+    $script:AutostartStatus = 'skipped'
+    return
+  }
+  $out = & $Target autostart install 2>$null
+  if ($LASTEXITCODE -eq 0) {
+    $first = @($out)[0]
+    if ($first) {
+      $script:AutostartStatus = ($first -replace '^autostart:\s*', '')
+    } else {
+      $script:AutostartStatus = 'installed'
+    }
+    if (-not $ServiceWasRunning) { Get-ServiceState }
+    return
+  }
+  $script:AutostartStatus = 'could not register'
+  Write-Warning "could not register the login service; run: $Target autostart install"
+}
+
+function Get-AutostartPlan {
+  if ($env:GRETONG_NO_AUTOSTART -eq '1') {
+    $script:AutostartStatus = 'skipped'
+    return
+  }
+  $script:AutostartStatus = 'would start at login'
+  if (Test-Path $Target) {
+    try {
+      $out = & $Target autostart status 2>$null
+      if ($LASTEXITCODE -eq 0) {
+        $first = (($out | Out-String).Trim() -split '\r?\n')[0]
+        if ($first -like 'autostart: installed*') {
+          $script:AutostartStatus = ($first -replace '^autostart:\s*', '')
+        }
+      }
+    } catch {}
+  }
+}
+
 function Install-Binary {
   param([string]$File)
   if (-not (Test-Path $BinDir)) {
@@ -435,6 +477,45 @@ function Get-DeviceFields {
   return $fields
 }
 
+function Resolve-WarpEdgeIps {
+  param([string]$HostName)
+  if (-not $HostName) { return '' }
+  $list = @()
+  try {
+    $addresses = [System.Net.Dns]::GetHostAddresses($HostName)
+    foreach ($addr in $addresses) {
+      if ($addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        $list += $addr.IPAddressToString
+      }
+    }
+  } catch {}
+  return (($list | Select-Object -First 8) -join ',')
+}
+
+function Get-WarpEndpoint {
+  param([string]$DevPath)
+  $fields = Get-DeviceFields -Path $DevPath
+  $hostName = [string]$fields['endpointHost']
+  $ips = [string]$fields['endpointIps']
+  $ports = [string]$fields['endpointPorts']
+  if (-not $hostName) { $hostName = 'engage.cloudflareclient.com:2408' }
+  $colon = $hostName.LastIndexOf(':')
+  if ($colon -gt 0) { $hostName = $hostName.Substring(0, $colon) }
+  $ip = ''
+  if ($ips) {
+    $arr = @($ips.Split(',') | Where-Object { $_ })
+    if ($arr.Count -gt 0) { $ip = $arr[(Get-Random -Minimum 0 -Maximum $arr.Count)] }
+  }
+  if (-not $ip) { $ip = $hostName }
+  $port = ''
+  if ($ports) {
+    $arr = @($ports.Split(',') | Where-Object { $_ -match '^\d+$' })
+    if ($arr.Count -gt 0) { $port = $arr[(Get-Random -Minimum 0 -Maximum $arr.Count)] }
+  }
+  if ($port -notmatch '^\d+$') { $port = '2408' }
+  return "${ip}:$port"
+}
+
 function Register-WarpDevice {
   param([int]$Slot)
   $dev = Join-Path $WarpDir "device-$Slot.txt"
@@ -464,7 +545,7 @@ function Register-WarpDevice {
         $script:WarpRateLimited = $true
         if ($attempt -lt $maxAttempts) {
           $wait = 5 * $attempt
-          Write-Host "  exit route $Slot/$WarpSlots: Cloudflare rate limit (HTTP 429); retrying in ${wait}s"
+          Write-Host "  exit route $Slot/${WarpSlots}: Cloudflare rate limit (HTTP 429); retrying in ${wait}s"
           Start-Sleep -Seconds $wait
           continue
         }
@@ -473,7 +554,7 @@ function Register-WarpDevice {
       if ($status -eq 0) {
         if ($attempt -lt $maxAttempts) {
           $wait = 3 * $attempt
-          Write-Host "  exit route $Slot/$WarpSlots: network error; retrying in ${wait}s"
+          Write-Host "  exit route $Slot/${WarpSlots}: network error; retrying in ${wait}s"
           Start-Sleep -Seconds $wait
           continue
         }
@@ -482,7 +563,7 @@ function Register-WarpDevice {
       if ($status -ge 500) {
         if ($attempt -lt $maxAttempts) {
           $wait = 3 * $attempt
-          Write-Host "  exit route $Slot/$WarpSlots: server error (HTTP $status); retrying in ${wait}s"
+          Write-Host "  exit route $Slot/${WarpSlots}: server error (HTTP $status); retrying in ${wait}s"
           Start-Sleep -Seconds $wait
           continue
         }
@@ -499,11 +580,41 @@ function Register-WarpDevice {
     $v6 = [string]$resp.config.interface.addresses.v6
   } catch { return $false }
   if (-not $peer -or -not $v4) { return $false }
+  $keyback = ''
+  try { $keyback = [string]$resp.key } catch {}
+  if ($keyback -and $keyback -ne $kp.Public) {
+    Write-Host "  exit route $Slot/${WarpSlots}: registration stored a different key"
+    return $false
+  }
+  $id = ''; $token = ''; $acctId = ''
+  try { $id = [string]$resp.id } catch {}
+  try { $token = [string]$resp.token } catch {}
+  try { $acctId = [string]$resp.account.id } catch {}
+  $hostName = 'engage.cloudflareclient.com'
+  $ports = ''
+  try {
+    $ep = $resp.config.peers[0].endpoint
+    if ($ep) {
+      if ($ep.host) { $hostName = [string]$ep.host }
+      if ($ep.ports) { $ports = (@($ep.ports) -join ',') }
+    }
+  } catch {}
+  $colon = $hostName.LastIndexOf(':')
+  if ($colon -gt 0) { $hostName = $hostName.Substring(0, $colon) }
+  if (-not $hostName) { $hostName = 'engage.cloudflareclient.com' }
+  if ($ports -notmatch '^\d+(,\d+)*$') { $ports = '' }
+  $ips = Resolve-WarpEdgeIps -HostName $hostName
   $lines = @(
     "priv=$($kp.Private)",
     "peer=$peer",
     "v4=$v4",
-    "v6=$v6"
+    "v6=$v6",
+    "deviceId=$id",
+    "token=$token",
+    "accountId=$acctId",
+    "endpointHost=$hostName",
+    "endpointIps=$ips",
+    "endpointPorts=$ports"
   )
   [IO.File]::WriteAllText($dev, (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
   return $true
@@ -516,6 +627,7 @@ function Write-WarpConfig {
   if (-not $fields['priv'] -or -not $fields['peer'] -or -not $fields['v4']) { return $false }
   $address = "$($fields['v4'])/32"
   if ($fields['v6']) { $address = "$address, $($fields['v6'])/128" }
+  $endpoint = Get-WarpEndpoint -DevPath $dev
   $lines = @(
     '[Interface]',
     "PrivateKey = $($fields['priv'])",
@@ -525,7 +637,7 @@ function Write-WarpConfig {
     '[Peer]',
     "PublicKey = $($fields['peer'])",
     'AllowedIPs = 0.0.0.0/0, ::/0',
-    'Endpoint = engage.cloudflareclient.com:2408',
+    "Endpoint = $endpoint",
     'PersistentKeepalive = 25',
     '',
     '[Socks5]',
@@ -655,6 +767,983 @@ function Start-WarpSlot {
   return $false
 }
 
+function Set-WarpCommonScript {
+  $path = Join-Path $WarpDir 'warp-common.ps1'
+  $content = @'
+# Shared helpers for gretong's local exit route scripts.
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+Add-Type -AssemblyName System.Numerics
+
+function Get-WarpField {
+  param([string]$Path, [string]$Key)
+  if (-not (Test-Path -LiteralPath $Path)) { return '' }
+  foreach ($line in Get-Content -LiteralPath $Path) {
+    $i = $line.IndexOf('=')
+    if ($i -gt 0 -and $line.Substring(0, $i) -eq $Key) { return $line.Substring($i + 1) }
+  }
+  return ''
+}
+
+function Get-WarpConfPort {
+  param([string]$Path)
+  if (-not (Test-Path -LiteralPath $Path)) { return 0 }
+  foreach ($line in Get-Content -LiteralPath $Path) {
+    if ($line -match '^\s*BindAddress\s*=\s*127\.0\.0\.1:(\d+)') { return [int]$Matches[1] }
+  }
+  return 0
+}
+
+function Test-WarpPortOpen {
+  param([int]$Port)
+  if ($Port -le 0) { return $false }
+  $client = New-Object System.Net.Sockets.TcpClient
+  try {
+    $ar = $client.BeginConnect('127.0.0.1', $Port, $null, $null)
+    if ($ar.AsyncWaitHandle.WaitOne(150)) {
+      $client.EndConnect($ar)
+      return $true
+    }
+    return $false
+  } catch {
+    return $false
+  } finally {
+    $client.Close()
+  }
+}
+
+function Get-WarpFreePort {
+  $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+  try {
+    for ($i = 0; $i -lt 60; $i++) {
+      $b = New-Object -TypeName byte[] -ArgumentList 4
+      $rng.GetBytes($b)
+      $n = [int]([BitConverter]::ToUInt32($b, 0) % 20000) + 40000
+      if (-not (Test-WarpPortOpen $n)) { return $n }
+    }
+  } finally {
+    $rng.Dispose()
+  }
+  return 0
+}
+
+function Get-WarpModValue {
+  param([System.Numerics.BigInteger]$Value, [System.Numerics.BigInteger]$Modulus)
+  $r = [System.Numerics.BigInteger]::Remainder($Value, $Modulus)
+  if ($r.Sign -lt 0) { $r = $r + $Modulus }
+  return $r
+}
+
+function ConvertFrom-WarpLittleEndian {
+  param([byte[]]$Bytes)
+  $buf = New-Object -TypeName byte[] -ArgumentList ($Bytes.Length + 1)
+  [Array]::Copy($Bytes, $buf, $Bytes.Length)
+  return [System.Numerics.BigInteger]::new([byte[]]$buf)
+}
+
+function ConvertTo-WarpLittleEndian {
+  param([System.Numerics.BigInteger]$Value, [int]$Length)
+  $raw = $Value.ToByteArray()
+  $out = New-Object -TypeName byte[] -ArgumentList $Length
+  $n = [Math]::Min($Length, $raw.Length)
+  [Array]::Copy($raw, $out, $n)
+  return ,$out
+}
+
+function Invoke-WarpX25519 {
+  param([byte[]]$Scalar, [byte[]]$Point)
+  Add-Type -AssemblyName System.Numerics
+  $p = [System.Numerics.BigInteger]::Pow([System.Numerics.BigInteger]2, [System.Numerics.BigInteger]255) - 19
+  $a24 = [System.Numerics.BigInteger]121665
+  $x1 = Get-WarpModValue (ConvertFrom-WarpLittleEndian $Point) $p
+  $x2 = [System.Numerics.BigInteger]1
+  $z2 = [System.Numerics.BigInteger]0
+  $x3 = $x1
+  $z3 = [System.Numerics.BigInteger]1
+  $swap = 0
+  for ($t = 254; $t -ge 0; $t--) {
+    $kt = ((($Scalar[$t -shr 3]) -shr ($t -band 7)) -band 1)
+    $swap = $swap -bxor $kt
+    if ($swap -ne 0) {
+      $tmp = $x2; $x2 = $x3; $x3 = $tmp
+      $tmp = $z2; $z2 = $z3; $z3 = $tmp
+    }
+    $swap = $kt
+    $a = Get-WarpModValue ($x2 + $z2) $p
+    $aa = Get-WarpModValue ($a * $a) $p
+    $b = Get-WarpModValue ($x2 - $z2) $p
+    $bb = Get-WarpModValue ($b * $b) $p
+    $e = Get-WarpModValue ($aa - $bb) $p
+    $c = Get-WarpModValue ($x3 + $z3) $p
+    $d = Get-WarpModValue ($x3 - $z3) $p
+    $da = Get-WarpModValue ($d * $a) $p
+    $cb = Get-WarpModValue ($c * $b) $p
+    $sum = Get-WarpModValue ($da + $cb) $p
+    $x3 = Get-WarpModValue ($sum * $sum) $p
+    $diff = Get-WarpModValue ($da - $cb) $p
+    $diff2 = Get-WarpModValue ($diff * $diff) $p
+    $z3 = Get-WarpModValue ($x1 * $diff2) $p
+    $x2 = Get-WarpModValue ($aa * $bb) $p
+    $inner = Get-WarpModValue ($aa + ($a24 * $e)) $p
+    $z2 = Get-WarpModValue ($e * $inner) $p
+  }
+  if ($swap -ne 0) {
+    $tmp = $x2; $x2 = $x3; $x3 = $tmp
+    $tmp = $z2; $z2 = $z3; $z3 = $tmp
+  }
+  $inv = [System.Numerics.BigInteger]::ModPow($z2, ($p - 2), $p)
+  $res = Get-WarpModValue ($x2 * $inv) $p
+  $bytes = ConvertTo-WarpLittleEndian -Value $res -Length 32
+  return ,$bytes
+}
+
+function New-WarpKeyPair {
+  $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+  $priv = New-Object -TypeName byte[] -ArgumentList 32
+  try { $rng.GetBytes($priv) } finally { $rng.Dispose() }
+  $priv[0] = [byte]($priv[0] -band 248)
+  $priv[31] = [byte]($priv[31] -band 127)
+  $priv[31] = [byte]($priv[31] -bor 64)
+  $base = New-Object -TypeName byte[] -ArgumentList 32
+  $base[0] = 9
+  $pub = Invoke-WarpX25519 -Scalar $priv -Point $base
+  return [pscustomobject]@{
+    Private = [Convert]::ToBase64String($priv)
+    Public = [Convert]::ToBase64String($pub)
+  }
+}
+
+function Resolve-WarpEdgeIps {
+  param([string]$HostName)
+  if (-not $HostName) { return '' }
+  $list = @()
+  try {
+    foreach ($addr in [System.Net.Dns]::GetHostAddresses($HostName)) {
+      if ($addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        $list += $addr.IPAddressToString
+      }
+    }
+  } catch {}
+  return (($list | Select-Object -First 8) -join ',')
+}
+
+function Get-WarpEndpoint {
+  param([string]$DevFile)
+  $hostName = Get-WarpField $DevFile 'endpointHost'
+  $ips = Get-WarpField $DevFile 'endpointIps'
+  $ports = Get-WarpField $DevFile 'endpointPorts'
+  if (-not $hostName) { $hostName = 'engage.cloudflareclient.com:2408' }
+  $colon = $hostName.LastIndexOf(':')
+  if ($colon -gt 0) { $hostName = $hostName.Substring(0, $colon) }
+  $ip = ''
+  if ($ips) {
+    $arr = @($ips.Split(',') | Where-Object { $_ })
+    if ($arr.Count -gt 0) { $ip = $arr[(Get-Random -Minimum 0 -Maximum $arr.Count)] }
+  }
+  if (-not $ip) { $ip = $hostName }
+  $port = ''
+  if ($ports) {
+    $arr = @($ports.Split(',') | Where-Object { $_ -match '^\d+$' })
+    if ($arr.Count -gt 0) { $port = $arr[(Get-Random -Minimum 0 -Maximum $arr.Count)] }
+  }
+  if ($port -notmatch '^\d+$') { $port = '2408' }
+  return ($ip + ':' + $port)
+}
+
+function Write-WarpDeviceFile {
+  param([string]$Path, [hashtable]$Fields)
+  $lines = @()
+  foreach ($key in @('priv','peer','v4','v6','deviceId','token','accountId','endpointHost','endpointIps','endpointPorts')) {
+    $lines += ($key + '=' + [string]$Fields[$key])
+  }
+  $text = (($lines -join ([string][char]10)) + [string][char]10)
+  $tmp = $Path + '.tmp.' + $PID
+  [IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($false)))
+  Move-Item -Force -LiteralPath $tmp -Destination $Path
+}
+
+function Write-WarpConfFile {
+  param([string]$Conf, [string]$DevFile, [int]$Port)
+  $priv = Get-WarpField $DevFile 'priv'
+  $peer = Get-WarpField $DevFile 'peer'
+  $v4 = Get-WarpField $DevFile 'v4'
+  $v6 = Get-WarpField $DevFile 'v6'
+  if (-not $priv -or -not $peer -or -not $v4) { return $false }
+  $endpoint = Get-WarpEndpoint $DevFile
+  $address = $v4 + '/32'
+  if ($v6) { $address = $address + ', ' + $v6 + '/128' }
+  $lines = @(
+    '[Interface]',
+    ('PrivateKey = ' + $priv),
+    ('Address = ' + $address),
+    'DNS = 1.1.1.1',
+    '',
+    '[Peer]',
+    ('PublicKey = ' + $peer),
+    'AllowedIPs = 0.0.0.0/0, ::/0',
+    ('Endpoint = ' + $endpoint),
+    'PersistentKeepalive = 25',
+    '',
+    '[Socks5]',
+    ('BindAddress = 127.0.0.1:' + $Port)
+  )
+  $text = (($lines -join ([string][char]10)) + [string][char]10)
+  $tmp = $Conf + '.tmp.' + $PID
+  try {
+    [IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -Force -LiteralPath $tmp -Destination $Conf
+    return $true
+  } catch {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    return $false
+  }
+}
+
+function Read-WarpRegFields {
+  param([string]$Raw)
+  if (-not $Raw) { return $null }
+  $obj = $null
+  try { $obj = $Raw | ConvertFrom-Json } catch { return $null }
+  $f = @{ Peer = ''; V4 = ''; V6 = ''; Key = ''; Id = ''; Token = ''; AccountId = ''; Host = 'engage.cloudflareclient.com'; Ports = '' }
+  try { $f.Peer = [string]$obj.config.peers[0].public_key } catch {}
+  try { $f.V4 = [string]$obj.config.interface.addresses.v4 } catch {}
+  try { $f.V6 = [string]$obj.config.interface.addresses.v6 } catch {}
+  try { $f.Key = [string]$obj.key } catch {}
+  try { $f.Id = [string]$obj.id } catch {}
+  try { $f.Token = [string]$obj.token } catch {}
+  try { $f.AccountId = [string]$obj.account.id } catch {}
+  try {
+    $ep = $obj.config.peers[0].endpoint
+    if ($ep) {
+      if ($ep.host) { $f.Host = [string]$ep.host }
+      if ($ep.ports) { $f.Ports = (@($ep.ports) -join ',') }
+    }
+  } catch {}
+  $colon = $f.Host.LastIndexOf(':')
+  if ($colon -gt 0) { $f.Host = $f.Host.Substring(0, $colon) }
+  if (-not $f.Host) { $f.Host = 'engage.cloudflareclient.com' }
+  if ($f.Ports -notmatch '^\d+(,\d+)*$') { $f.Ports = '' }
+  return [pscustomobject]$f
+}
+'@
+  [IO.File]::WriteAllText($path, $content, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Set-WarpTopupScript {
+  $path = Join-Path $WarpDir 'topup.ps1'
+  $content = @'
+# Retries local exit routes Cloudflare rate limited at install time.
+$ErrorActionPreference = 'Continue'
+. (Join-Path $PSScriptRoot 'warp-common.ps1')
+$Dir = $PSScriptRoot
+$Bin = Join-Path $Dir 'wireproxy.exe'
+$Proxies = Join-Path (Split-Path -Parent $Dir) 'proxies.txt'
+$Slots = __SLOTS__
+$Mark = '__MARK__'
+$Lock = Join-Path $Dir 'topup.lock'
+$Log = Join-Path $Dir 'topup.log'
+$script:RateLimited = $false
+
+function Write-TopupLog {
+  param([string]$Text)
+  $stamp = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+  try { Add-Content -LiteralPath $Log -Value ($stamp + ' ' + $Text) -Encoding UTF8 } catch {}
+}
+
+function Test-LiveSlot {
+  param([int]$Slot)
+  $conf = Join-Path $Dir ('proxy-' + $Slot + '.conf')
+  if (-not (Test-Path -LiteralPath $conf)) { return $false }
+  $p = Get-WarpConfPort $conf
+  return ($p -gt 0 -and (Test-WarpPortOpen $p))
+}
+
+function Register-Once {
+  param([int]$Slot)
+  $script:RateLimited = $false
+  $kp = New-WarpKeyPair
+  $tos = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")
+  $payload = '{"key":"' + $kp.Public + '","install_id":"","fcm_token":"","tos":"' + $tos + '","model":"PC","serial_number":"","locale":"en_US"}'
+  $status = 0
+  $raw = ''
+  try {
+    $response = Invoke-WebRequest -UseBasicParsing -Method Post -Uri 'https://api.cloudflareclient.com/v0a2158/reg' -Headers @{ 'CF-Client-Version' = 'a-6.11-2223' } -UserAgent 'okhttp/3.12.1' -ContentType 'application/json' -Body $payload -TimeoutSec 25 -ErrorAction Stop
+    $status = [int]$response.StatusCode
+    $raw = [string]$response.Content
+  } catch {
+    try { if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode } } catch {}
+  }
+  if ($status -eq 429) { $script:RateLimited = $true }
+  if ($status -lt 200 -or $status -ge 300) { return $false }
+  $f = Read-WarpRegFields $raw
+  if (-not $f) { return $false }
+  if ($f.Key -and $f.Key -ne $kp.Public) { return $false }
+  if (-not $f.Peer -or -not $f.V4) { return $false }
+  $ips = Resolve-WarpEdgeIps $f.Host
+  $fields = @{
+    priv = $kp.Private
+    peer = $f.Peer
+    v4 = $f.V4
+    v6 = $f.V6
+    deviceId = $f.Id
+    token = $f.Token
+    accountId = $f.AccountId
+    endpointHost = $f.Host
+    endpointIps = $ips
+    endpointPorts = $f.Ports
+  }
+  try { Write-WarpDeviceFile -Path (Join-Path $Dir ('device-' + $Slot + '.txt')) -Fields $fields } catch { return $false }
+  return $true
+}
+
+function Start-TopupSlot {
+  param([int]$Slot)
+  if (Test-LiveSlot $Slot) { return $true }
+  $dev = Join-Path $Dir ('device-' + $Slot + '.txt')
+  $priv = Get-WarpField $dev 'priv'
+  $peer = Get-WarpField $dev 'peer'
+  $v4 = Get-WarpField $dev 'v4'
+  if (-not $priv -or -not $peer -or -not $v4) { return $false }
+  $port = Get-WarpFreePort
+  if ($port -le 0) { return $false }
+  $conf = Join-Path $Dir ('proxy-' + $Slot + '.conf')
+  if (-not (Write-WarpConfFile -Conf $conf -DevFile $dev -Port $port)) { return $false }
+  $log = Join-Path $Dir ('proxy-' + $Slot + '.log')
+  $errLog = Join-Path $Dir ('proxy-' + $Slot + '.err.log')
+  $proc = $null
+  try {
+    $proc = Start-Process -FilePath $Bin -ArgumentList @('-c', $conf, '-s') -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errLog -ErrorAction Stop
+  } catch {
+    Remove-Item -LiteralPath $conf -Force -ErrorAction SilentlyContinue
+    return $false
+  }
+  try { [IO.File]::WriteAllText((Join-Path $Dir ('proxy-' + $Slot + '.pid')), ([string]$proc.Id + [string][char]10), (New-Object System.Text.UTF8Encoding($false))) } catch {}
+  for ($i = 0; $i -lt 40; $i++) {
+    if ($proc.HasExited) { break }
+    if (Test-WarpPortOpen $port) { return $true }
+    Start-Sleep -Milliseconds 200
+  }
+  try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+  Remove-Item -LiteralPath $conf -Force -ErrorAction SilentlyContinue
+  return $false
+}
+
+function Write-TopupProxies {
+  if (Test-Path -LiteralPath $Proxies) {
+    $len = 0
+    try { $len = (Get-Item -LiteralPath $Proxies).Length } catch {}
+    if ($len -gt 0) {
+      $first = ''
+      try { $first = [string](Get-Content -LiteralPath $Proxies -TotalCount 1) } catch {}
+      if ($first -ne $Mark) { return $true }
+    }
+  }
+  $out = New-Object System.Collections.Generic.List[string]
+  $out.Add($Mark)
+  for ($slot = 1; $slot -le $Slots; $slot++) {
+    $conf = Join-Path $Dir ('proxy-' + $slot + '.conf')
+    if (Test-Path -LiteralPath $conf) {
+      $p = Get-WarpConfPort $conf
+      if ($p -gt 0 -and (Test-WarpPortOpen $p)) { $out.Add('socks5h://127.0.0.1:' + $p) }
+    }
+  }
+  if ($out.Count -le 1) { return $false }
+  $tmp = $Proxies + '.tmp.' + $PID
+  try {
+    [IO.File]::WriteAllText($tmp, (($out -join ([string][char]10)) + [string][char]10), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -Force -LiteralPath $tmp -Destination $Proxies
+    return $true
+  } catch {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    return $false
+  }
+}
+
+function Get-MissingCount {
+  $m = 0
+  for ($slot = 1; $slot -le $Slots; $slot++) {
+    if (-not (Test-LiveSlot $slot)) { $m++ }
+  }
+  return $m
+}
+
+function Get-Backoff {
+  param([int]$Step)
+  $table = @(30, 60, 120, 300, 600, 900)
+  if ($Step -lt 0) { $Step = 0 }
+  if ($Step -ge $table.Count) { $Step = $table.Count - 1 }
+  return $table[$Step]
+}
+
+if (-not (Test-Path -LiteralPath $Bin)) { exit 0 }
+if (Test-Path -LiteralPath $Lock) {
+  $old = ''
+  try { $old = [string](Get-Content -LiteralPath (Join-Path $Lock 'pid') -ErrorAction SilentlyContinue | Select-Object -First 1) } catch {}
+  if (($old -match '^\d+$') -and (Get-Process -Id ([int]$old) -ErrorAction SilentlyContinue)) { exit 0 }
+  Remove-Item -Recurse -Force -LiteralPath $Lock -ErrorAction SilentlyContinue
+}
+try { New-Item -ItemType Directory -Force -Path $Lock -ErrorAction Stop | Out-Null } catch { exit 0 }
+try { Set-Content -LiteralPath (Join-Path $Lock 'pid') -Value ([string]$PID) -Encoding ASCII -ErrorAction SilentlyContinue } catch {}
+
+try {
+  Write-TopupLog 'watching for missing exit routes'
+  $step = 0
+  while ($true) {
+    $left = Get-MissingCount
+    if ($left -eq 0) { break }
+    $brought = $false
+    $rate = $false
+    for ($slot = 1; $slot -le $Slots; $slot++) {
+      if (Test-LiveSlot $slot) { continue }
+      if (Start-TopupSlot $slot) {
+        $brought = $true
+        Write-TopupProxies | Out-Null
+        Write-TopupLog ('route ' + $slot + '/' + $Slots + ' up on 127.0.0.1:' + (Get-WarpConfPort (Join-Path $Dir ('proxy-' + $slot + '.conf'))))
+      } elseif (-not $rate) {
+        if (Register-Once $slot) {
+          if (Start-TopupSlot $slot) {
+            $brought = $true
+            Write-TopupProxies | Out-Null
+            Write-TopupLog ('route ' + $slot + '/' + $Slots + ' registered and up on 127.0.0.1:' + (Get-WarpConfPort (Join-Path $Dir ('proxy-' + $slot + '.conf'))))
+          }
+        } elseif ($script:RateLimited) {
+          $rate = $true
+        }
+      }
+    }
+    $left = Get-MissingCount
+    if ($left -eq 0) { break }
+    if ($rate) {
+      $wait = 15
+    } else {
+      if ($brought) { $step = 0 }
+      $wait = Get-Backoff $step
+      if ($step -lt 5) { $step++ }
+    }
+    Write-TopupLog ([string]$left + ' route(s) still down; retrying in ' + [string]$wait + 's')
+    Start-Sleep -Seconds $wait
+  }
+  Write-TopupProxies | Out-Null
+  Write-TopupLog ('all ' + [string]$Slots + ' exit routes are up')
+} finally {
+  Remove-Item -Recurse -Force -LiteralPath $Lock -ErrorAction SilentlyContinue
+}
+'@
+  $content = $content.Replace('__SLOTS__', [string]$WarpSlots).Replace('__MARK__', $ProxiesMark)
+  [IO.File]::WriteAllText($path, $content, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Set-WarpRotateScript {
+  $path = Join-Path $WarpDir 'rotate.ps1'
+  $content = @'
+# Rotates one local exit route to a fresh egress network when a provider cap is reached.
+param([string]$PortArg = '', [string]$BurnedArg = '')
+$ErrorActionPreference = 'Continue'
+. (Join-Path $PSScriptRoot 'warp-common.ps1')
+
+$Dir = $PSScriptRoot
+$Bin = Join-Path $Dir 'wireproxy.exe'
+$Log = Join-Path $Dir 'rotate.log'
+$Burn = Join-Path $Dir 'warp-burned.json'
+$Blocked = Join-Path $Dir 'warp-reg-blocked-until'
+$Lock = Join-Path $Dir 'warp-register.lock'
+$WarpHopsMax = 3
+$BurnTtl = 1800000
+$BurnKeep = 500
+$script:LockHeld = $false
+$Port = 0
+$Slot = ''
+$DevFile = ''
+
+function Write-RotateLog {
+  param([string]$Text)
+  $stamp = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+  try { Add-Content -LiteralPath $Log -Value ($stamp + ' ' + $Text) -Encoding UTF8 } catch {}
+}
+
+function Get-NowMs {
+  return [long]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+}
+
+function Get-RotateRand {
+  param([int]$Max)
+  if ($Max -le 0) { $Max = 1 }
+  return (Get-Random -Minimum 0 -Maximum $Max)
+}
+
+function Get-RegBlockedUntil {
+  $val = 0L
+  if (Test-Path -LiteralPath $Blocked) {
+    $text = ''
+    try { $text = [string](Get-Content -LiteralPath $Blocked -ErrorAction SilentlyContinue | Select-Object -First 1) } catch {}
+    if ($text -match '^\d+$') { $val = [long]$text }
+  }
+  return $val
+}
+
+function Test-DeviceValid {
+  if (-not (Test-Path -LiteralPath $DevFile)) { return $false }
+  $priv = Get-WarpField $DevFile 'priv'
+  $peer = Get-WarpField $DevFile 'peer'
+  $v4 = Get-WarpField $DevFile 'v4'
+  return ($priv -and $peer -and $v4)
+}
+
+function Get-NetKey {
+  param([string]$Ip)
+  if (-not $Ip) { return '' }
+  if ($Ip -notmatch ':') { return $Ip }
+  $head = @()
+  $tail = @()
+  if ($Ip -match '::') {
+    $halves = $Ip -split '::'
+    if ($halves.Count -gt 0 -and $halves[0]) { $head = @($halves[0].Split(':')) }
+    if ($halves.Count -gt 1 -and $halves[1]) { $tail = @($halves[1].Split(':')) }
+    $z = 8 - $head.Count - $tail.Count
+    if ($z -lt 0) { $z = 0 }
+    $zeros = @()
+    for ($i = 0; $i -lt $z; $i++) { $zeros += '0' }
+    $full = @($head) + @($zeros) + @($tail)
+  } else {
+    $full = @($Ip.Split(':'))
+  }
+  $out = @()
+  $limit = [Math]::Min(4, $full.Count)
+  for ($i = 0; $i -lt $limit; $i++) {
+    $x = [string]($full[$i]).ToLowerInvariant() -replace '^0+', ''
+    if (-not $x) { $x = '0' }
+    $out += $x
+  }
+  return ($out -join ':')
+}
+
+function Read-Burned {
+  $map = @{}
+  if (-not (Test-Path -LiteralPath $Burn)) { return $map }
+  try {
+    $obj = (Get-Content -LiteralPath $Burn -Raw) | ConvertFrom-Json
+    if ($obj.keys) {
+      foreach ($p in $obj.keys.PSObject.Properties) {
+        $val = 0L
+        try { $val = [long]$p.Value } catch { $val = 0L }
+        if ($val -gt 0) { $map[$p.Name] = $val }
+      }
+    }
+  } catch {}
+  return $map
+}
+
+function Test-Burned {
+  param([string]$Key)
+  if (-not $Key) { return $false }
+  if (-not (Test-Path -LiteralPath $Burn)) { return $false }
+  $map = Read-Burned
+  if (-not $map.ContainsKey($Key)) { return $false }
+  return (((Get-NowMs) - $map[$Key]) -lt $BurnTtl)
+}
+
+function Add-Burned {
+  param([string]$Key)
+  if (-not $Key) { return }
+  $now = Get-NowMs
+  $map = Read-Burned
+  $kept = @{}
+  foreach ($k in $map.Keys) {
+    if (($now - $map[$k]) -lt $BurnTtl) { $kept[$k] = $map[$k] }
+  }
+  if (-not $kept.ContainsKey($Key)) { $kept[$Key] = $now }
+  $entries = @($kept.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First $BurnKeep)
+  $pairs = @()
+  foreach ($e in $entries) { $pairs += ('"' + [string]$e.Key + '":' + [string]$e.Value) }
+  $text = '{"version":2,"keys":{' + ($pairs -join ',') + '}}'
+  $tmp = $Burn + '.tmp.' + $PID
+  try {
+    [IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -Force -LiteralPath $tmp -Destination $Burn
+  } catch {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Find-Slot {
+  foreach ($conf in Get-ChildItem -Path $Dir -Filter 'proxy-*.conf' -ErrorAction SilentlyContinue) {
+    $p = Get-WarpConfPort $conf.FullName
+    if ($p -eq $Port) { return ($conf.Name -replace '^proxy-', '' -replace '\.conf$', '') }
+  }
+  return ''
+}
+
+function Stop-Tunnel {
+  $pidFile = Join-Path $Dir ('proxy-' + $Slot + '.pid')
+  $pidVal = 0
+  if (Test-Path -LiteralPath $pidFile) {
+    $text = ''
+    try { $text = [string](Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1) } catch {}
+    if ($text -match '^\d+$') { $pidVal = [int]$text }
+  }
+  if ($pidVal -gt 0) {
+    $proc = Get-Process -Id $pidVal -ErrorAction SilentlyContinue
+    if ($proc) {
+      $matchesConf = $false
+      try {
+        $cim = Get-CimInstance Win32_Process -Filter ('ProcessId = ' + $pidVal) -ErrorAction SilentlyContinue
+        if ($cim -and $cim.CommandLine -like ('*proxy-' + $Slot + '.conf*')) { $matchesConf = $true }
+      } catch {}
+      if ($matchesConf) { try { Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue } catch {} }
+    }
+  }
+  try {
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'wireproxy*' -and $_.CommandLine -like ('*proxy-' + $Slot + '.conf*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  } catch {}
+  Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
+  for ($i = 0; $i -lt 20; $i++) {
+    if (-not (Test-WarpPortOpen $Port)) { return }
+    Start-Sleep -Milliseconds 250
+  }
+  try {
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'wireproxy*' -and $_.CommandLine -like ('*proxy-' + $Slot + '.conf*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  } catch {}
+  for ($i = 0; $i -lt 10; $i++) {
+    if (-not (Test-WarpPortOpen $Port)) { return }
+    Start-Sleep -Milliseconds 250
+  }
+}
+
+function Start-Tunnel {
+  if (-not (Test-Path -LiteralPath $Bin)) { Write-RotateLog ('tunnel client missing: ' + $Bin); return $false }
+  $conf = Join-Path $Dir ('proxy-' + $Slot + '.conf')
+  $pidf = Join-Path $Dir ('proxy-' + $Slot + '.pid')
+  if (-not (Write-WarpConfFile -Conf $conf -DevFile $DevFile -Port $Port)) { Write-RotateLog 'saved device is incomplete'; return $false }
+  $log = Join-Path $Dir 'tunnel.log'
+  $errLog = Join-Path $Dir 'tunnel.err.log'
+  $proc = $null
+  try {
+    $proc = Start-Process -FilePath $Bin -ArgumentList @('-c', $conf, '-s') -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errLog -ErrorAction Stop
+  } catch {
+    Write-RotateLog 'could not start the tunnel client'
+    return $false
+  }
+  try { [IO.File]::WriteAllText($pidf, ([string]$proc.Id + [string][char]10), (New-Object System.Text.UTF8Encoding($false))) } catch {}
+  for ($i = 0; $i -lt 40; $i++) {
+    if ($proc.HasExited) { break }
+    if (Test-WarpPortOpen $Port) { Write-RotateLog ('tunnel up on 127.0.0.1:' + [string]$Port); return $true }
+    Start-Sleep -Milliseconds 250
+  }
+  Stop-Tunnel
+  Write-RotateLog 'the tunnel did not come up (see tunnel.log)'
+  return $false
+}
+
+function Invoke-RegisterNetwork {
+  $kp = New-WarpKeyPair
+  $tos = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")
+  $payload = '{"key":"' + $kp.Public + '","install_id":"","fcm_token":"","tos":"' + $tos + '","model":"PC","serial_number":"","locale":"en_US"}'
+  $ok = $false
+  $status = 0
+  $lastFields = $null
+  for ($attempt = 0; $attempt -lt 6 -and -not $ok; $attempt++) {
+    $status = 0
+    $raw = ''
+    try {
+      $response = Invoke-WebRequest -UseBasicParsing -Method Post -Uri 'https://api.cloudflareclient.com/v0a2158/reg' -Headers @{ 'CF-Client-Version' = 'a-6.11-2223' } -UserAgent 'okhttp/3.12.1' -ContentType 'application/json' -Body $payload -TimeoutSec 20 -ErrorAction Stop
+      $status = [int]$response.StatusCode
+      $raw = [string]$response.Content
+    } catch {
+      try { if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode } } catch {}
+    }
+    if ($status -eq 429) {
+      try { [IO.File]::WriteAllText($Blocked, [string]((Get-NowMs) + 60000), (New-Object System.Text.UTF8Encoding($false))) } catch {}
+    }
+    if ($status -ge 200 -and $status -lt 300) {
+      $f = Read-WarpRegFields $raw
+      if ($f) {
+        if (-not $f.Key -or $f.Key -eq $kp.Public) {
+          $ok = $true
+          $lastFields = $f
+          break
+        } else {
+          Write-RotateLog 'registration stored a different key'
+        }
+      }
+    }
+    if ($status -ne 0 -and $status -lt 500 -and $status -ne 429) { break }
+    if ($status -eq 429) {
+      $wait = 2000 -shl $attempt
+      if ($wait -gt 30000) { $wait = 30000 }
+    } else {
+      $wait = 1200 * ($attempt + 1)
+    }
+    $wait += (Get-RotateRand 700)
+    Start-Sleep -Milliseconds $wait
+  }
+  if (-not $ok -or -not $lastFields) {
+    Write-RotateLog ('registration failed: HTTP ' + [string]$status)
+    return $false
+  }
+  $hostName = $lastFields.Host
+  $ports = $lastFields.Ports
+  if (-not $ports) { $ports = '2408' }
+  $ips = Resolve-WarpEdgeIps $hostName
+  $fields = @{
+    priv = $kp.Private
+    peer = $lastFields.Peer
+    v4 = $lastFields.V4
+    v6 = $lastFields.V6
+    deviceId = $lastFields.Id
+    token = $lastFields.Token
+    accountId = $lastFields.AccountId
+    endpointHost = $hostName
+    endpointIps = $ips
+    endpointPorts = $ports
+  }
+  if (-not (Test-Path -LiteralPath (Split-Path -Parent $DevFile))) { return $false }
+  try { Write-WarpDeviceFile -Path $DevFile -Fields $fields } catch { Write-RotateLog 'could not save the device'; return $false }
+  Write-RotateLog ('registered ' + $lastFields.V4 + ' via ' + $hostName)
+  return $true
+}
+
+function Invoke-RefreshKey {
+  $id = Get-WarpField $DevFile 'deviceId'
+  $token = Get-WarpField $DevFile 'token'
+  if (-not $id -or -not $token) { return $false }
+  $kp = New-WarpKeyPair
+  $status = 0
+  $raw = ''
+  try {
+    $response = Invoke-WebRequest -UseBasicParsing -Method Patch -Uri ('https://api.cloudflareclient.com/v0a2158/reg/' + $id) -Headers @{ 'CF-Client-Version' = 'a-6.11-2223'; 'Authorization' = ('Bearer ' + $token) } -UserAgent 'okhttp/3.12.1' -ContentType 'application/json' -Body ('{"key":"' + $kp.Public + '"}') -TimeoutSec 20 -ErrorAction Stop
+    $status = [int]$response.StatusCode
+    $raw = [string]$response.Content
+  } catch {
+    try { if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode } } catch {}
+  }
+  if ($status -lt 200 -or $status -ge 300) {
+    Write-RotateLog ('key rotation refused: HTTP ' + [string]$status)
+    return $false
+  }
+  $f = Read-WarpRegFields $raw
+  if (-not $f) { Write-RotateLog 'key rotation failed: incomplete response'; return $false }
+  if ($f.Key -and $f.Key -ne $kp.Public) { Write-RotateLog 'key rotation stored a different key'; return $false }
+  $newId = $f.Id
+  if (-not $newId) { $newId = $id }
+  $newToken = $f.Token
+  if (-not $newToken) { $newToken = $token }
+  $oldAcct = Get-WarpField $DevFile 'accountId'
+  $newAcct = $f.AccountId
+  if (-not $newAcct) { $newAcct = $oldAcct }
+  $hostName = $f.Host
+  $ports = $f.Ports
+  if (-not $ports) { $ports = '2408' }
+  $ips = Resolve-WarpEdgeIps $hostName
+  $fields = @{
+    priv = $kp.Private
+    peer = $f.Peer
+    v4 = $f.V4
+    v6 = $f.V6
+    deviceId = $newId
+    token = $newToken
+    accountId = $newAcct
+    endpointHost = $hostName
+    endpointIps = $ips
+    endpointPorts = $ports
+  }
+  try { Write-WarpDeviceFile -Path $DevFile -Fields $fields } catch { Write-RotateLog 'could not save the device'; return $false }
+  Write-RotateLog ('keys rotated ' + $f.V4 + ' via ' + $hostName)
+  return $true
+}
+
+function Release-Lock {
+  if ($script:LockHeld) {
+    Remove-Item -LiteralPath $Lock -Force -ErrorAction SilentlyContinue
+    $script:LockHeld = $false
+  }
+}
+
+function Wait-RegisterTurn {
+  $deadline = (Get-NowMs) + 45000
+  while ($true) {
+    if ((Get-NowMs) -ge $deadline) { return }
+    try {
+      $fs = [IO.File]::Open($Lock, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+      $bytes = [Text.Encoding]::ASCII.GetBytes(([string]$PID + [string][char]10))
+      $fs.Write($bytes, 0, $bytes.Length)
+      $fs.Close()
+      $script:LockHeld = $true
+      return
+    } catch {}
+    $holder = ''
+    if (Test-Path -LiteralPath $Lock) {
+      try { $holder = [string](Get-Content -LiteralPath $Lock -ErrorAction SilentlyContinue | Select-Object -First 1) } catch {}
+    }
+    if ($holder -notmatch '^\d+$') {
+      Remove-Item -LiteralPath $Lock -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 100
+      continue
+    }
+    if ([int]$holder -ne $PID) {
+      if (-not (Get-Process -Id ([int]$holder) -ErrorAction SilentlyContinue)) {
+        Remove-Item -LiteralPath $Lock -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 100
+        continue
+      }
+    }
+    Start-Sleep -Milliseconds (1000 + (Get-RotateRand 500))
+  }
+}
+
+function Register-With-Lock {
+  if (Test-DeviceValid) { return $true }
+  Wait-RegisterTurn
+  if (Test-DeviceValid) { Release-Lock; return $true }
+  $ok = Invoke-RegisterNetwork
+  Release-Lock
+  return $ok
+}
+
+function Replace-Device {
+  $backup = $null
+  if (Test-Path -LiteralPath $DevFile) {
+    try { $backup = [IO.File]::ReadAllText($DevFile) } catch {}
+  }
+  Remove-Item -LiteralPath $DevFile -Force -ErrorAction SilentlyContinue
+  if (Register-With-Lock) { return $true }
+  if ($backup) {
+    try { [IO.File]::WriteAllText($DevFile, $backup, (New-Object System.Text.UTF8Encoding($false))) } catch {}
+  }
+  return $false
+}
+
+function Invoke-EgressOnce {
+  $cmd = Get-Command curl.exe -ErrorAction SilentlyContinue
+  if (-not $cmd) { return '' }
+  foreach ($url in @('https://icanhazip.com', 'https://ifconfig.me/ip', 'https://checkip.amazonaws.com')) {
+    $out = ''
+    try { $out = [string](& curl.exe -s --max-time 8 --socks5-hostname ('127.0.0.1:' + [string]$Port) $url 2>$null) } catch {}
+    $ip = ($out -replace '\s', '').ToLowerInvariant()
+    if ($ip -and ($ip -match '^[0-9a-f:.]+$')) { return $ip }
+  }
+  return ''
+}
+
+function Invoke-Egress {
+  $until = (Get-NowMs) + 20000
+  while ($true) {
+    $ip = Invoke-EgressOnce
+    if ($ip) { return $ip }
+    if ((Get-NowMs) -ge $until) { return '' }
+    Start-Sleep -Milliseconds 1500
+  }
+}
+
+function Invoke-Hop {
+  param([int]$Attempt, [int]$Reached)
+  Stop-Tunnel
+  $have = Test-DeviceValid
+  $done = $false
+  if ($Attempt -eq 2 -and $have) {
+    $token = Get-WarpField $DevFile 'token'
+    $devId = Get-WarpField $DevFile 'deviceId'
+    if ($token -and $devId) {
+      if (Invoke-RefreshKey) { $done = $true }
+    }
+    if (-not $done -and -not $token) {
+      if ((Get-NowMs) -ge (Get-RegBlockedUntil)) {
+        if (Replace-Device) { $done = $true } else { Write-RotateLog 'could not gain a device token; keeping the saved device' }
+      }
+    }
+  }
+  if (-not $done -and $Attempt -ge 3 -and $Reached -eq 0 -and $have) {
+    if ((Get-NowMs) -lt (Get-RegBlockedUntil)) {
+      Write-RotateLog 'registration is rate limited; keeping the saved device'
+      return $false
+    }
+    if (Replace-Device) { $done = $true } else { Write-RotateLog 'could not replace the device; keeping the saved device' }
+  }
+  if (-not $done) {
+    if (-not (Test-DeviceValid)) {
+      if (-not (Register-With-Lock)) { return $false }
+    }
+  }
+  return (Start-Tunnel)
+}
+
+if ($PortArg -notmatch '^\d+$') {
+  Write-RotateLog ('invalid port: ' + $PortArg)
+  exit 1
+}
+$Port = [int]$PortArg
+if (-not (Test-Path -LiteralPath $Bin)) {
+  Write-RotateLog ('tunnel client missing: ' + $Bin)
+  exit 1
+}
+$Slot = Find-Slot
+if (-not $Slot) {
+  Write-RotateLog ('no tunnel slot listens on 127.0.0.1:' + [string]$Port)
+  exit 1
+}
+if ($Slot -notmatch '^\d+$') {
+  Write-RotateLog ('invalid slot for 127.0.0.1:' + [string]$Port)
+  exit 1
+}
+$DevFile = Join-Path $Dir ('device-' + $Slot + '.txt')
+
+$exitCode = 1
+try {
+  $before = Invoke-EgressOnce
+  if (-not $before) { $before = $BurnedArg }
+  if ($BurnedArg) { Add-Burned (Get-NetKey $BurnedArg) }
+  $reached = 0
+  $broken = 0
+  $attempt = 1
+  while ($attempt -le $WarpHopsMax) {
+    if ($attempt -eq 1) { $how = 'new session' }
+    elseif ($attempt -eq 2) { $how = 'rotated keys' }
+    else { $how = 'restart/reg' }
+    $beforeText = 'unknown'
+    if ($before) { $beforeText = $before }
+    Write-RotateLog ('hopping (' + $how + ', try ' + [string]$attempt + '/' + [string]$WarpHopsMax + ', egress was ' + $beforeText + ')')
+    if (-not (Invoke-Hop -Attempt $attempt -Reached $reached)) { break }
+    $after = Invoke-Egress
+    if (-not $after) {
+      $broken = 1
+      Write-RotateLog 'the new connection did not come up'
+      $attempt++
+      continue
+    }
+    $reached = 1
+    $broken = 0
+    if ($after -eq $before) {
+      Write-RotateLog 'the egress did not move'
+      $attempt++
+      continue
+    }
+    if ($attempt -lt $WarpHopsMax) {
+      if ($BurnedArg -and $after -eq $BurnedArg) {
+        Write-RotateLog 'landed on the burned network'
+        $attempt++
+        continue
+      }
+      $key = Get-NetKey $after
+      if ($key -and (Test-Burned $key)) {
+        Write-RotateLog ('landed on a network that is already out of quota (' + $key + '); hopping again')
+        $attempt++
+        continue
+      }
+    }
+    Write-RotateLog ('rotated: ' + $beforeText + ' -> ' + $after)
+    $exitCode = 0
+    break
+  }
+  if ($exitCode -ne 0 -and $broken -eq 1) {
+    Stop-Tunnel
+    Write-RotateLog 'the tunnel was closed again because it was not passing any traffic'
+  }
+} finally {
+  Release-Lock
+}
+exit $exitCode
+'@
+  [IO.File]::WriteAllText($path, $content, (New-Object System.Text.UTF8Encoding($false)))
+}
+
 function Set-WarpLauncher {
   $path = Join-Path $WarpDir 'up.ps1'
   $launcher = @'
@@ -663,6 +1752,12 @@ $ErrorActionPreference = 'SilentlyContinue'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $bin = Join-Path $dir 'wireproxy.exe'
 if (-not (Test-Path -LiteralPath $bin)) { exit 0 }
+$topup = Join-Path $dir 'topup.ps1'
+if (Test-Path -LiteralPath $topup) {
+  $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  if (-not (Test-Path -LiteralPath $ps)) { $ps = 'powershell.exe' }
+  try { Start-Process -FilePath $ps -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$topup) -WindowStyle Hidden -RedirectStandardOutput (Join-Path $dir 'topup.out.log') -RedirectStandardError (Join-Path $dir 'topup.err.log') | Out-Null } catch {}
+}
 function Test-Open {
   param([int]$Port)
   if ($Port -le 0) { return $false }
@@ -724,6 +1819,18 @@ function Write-ProxiesFile {
   return $true
 }
 
+function Start-WarpTopup {
+  $path = Join-Path $WarpDir 'topup.ps1'
+  if (-not (Test-Path -LiteralPath $path)) { return }
+  $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  if (-not (Test-Path -LiteralPath $ps)) { $ps = 'powershell.exe' }
+  $log = Join-Path $WarpDir 'topup.out.log'
+  $errLog = Join-Path $WarpDir 'topup.err.log'
+  try {
+    Start-Process -FilePath $ps -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$path) -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError $errLog -ErrorAction Stop | Out-Null
+  } catch {}
+}
+
 function Set-Proxies {
   $script:RoutesStatus = ''
   $script:WarpRateLimited = $false
@@ -747,34 +1854,41 @@ function Set-Proxies {
     if (Start-WarpSlot -Slot $slot) {
       $ok++
       $port = Get-ConfPort -Path (Join-Path $WarpDir "proxy-$slot.conf")
-      Write-Host "  exit route $slot/$WarpSlots: up on 127.0.0.1:$port"
+      Write-Host "  exit route $slot/${WarpSlots}: up on 127.0.0.1:$port"
     } else {
-      Write-Host "  exit route $slot/$WarpSlots: unavailable"
+      Write-Host "  exit route $slot/${WarpSlots}: unavailable"
       if ($script:WarpRateLimited -and -not (Test-Path -LiteralPath $dev)) { $skipped++ }
     }
   }
   if ($skipped -gt 0) {
     Write-Host "  $skipped local exit route(s) skipped after Cloudflare rate limit (HTTP 429)"
   }
+  Set-WarpCommonScript
+  Set-WarpTopupScript
+  Set-WarpRotateScript
+  Set-WarpLauncher
   if ($ok -eq 0) {
     if ($script:WarpRateLimited) {
-      $script:RoutesStatus = "unavailable (Cloudflare rate limit HTTP 429)"
-      Write-Warning 'Cloudflare is rate limiting new exit routes from this network; run the installer again later to add them'
+      $script:RoutesStatus = "unavailable (Cloudflare rate limit HTTP 429; adding routes automatically)"
+      Write-Warning 'Cloudflare is rate limiting new exit routes from this network; gretong adds them automatically in the background'
     } else {
       $script:RoutesStatus = 'none (direct connection)'
       Write-Warning 'no local exit route could be started; farming will use a direct connection'
     }
+    Start-WarpTopup
     return
   }
-  Set-WarpLauncher
   if (Write-ProxiesFile) {
     if ($skipped -gt 0) {
-      $script:RoutesStatus = "$ok local tunnels ($skipped skipped: rate limited)"
+      $script:RoutesStatus = "$ok local tunnels ($skipped pending, added automatically)"
     } else {
       $script:RoutesStatus = "$ok local tunnels"
     }
   } else {
     $script:RoutesStatus = "$ok local tunnels (kept existing $ProxiesFile)"
+  }
+  if ($ok -lt $WarpSlots) {
+    Start-WarpTopup
   }
 }
 
@@ -820,6 +1934,7 @@ function Show-Summary {
   Write-Row 'PATH' $PathStatus
   if ($RoutesStatus) { Write-Row 'Routes' $RoutesStatus }
   Write-Row 'Service' $ServiceStatus
+  if ($AutostartStatus) { Write-Row 'Autostart' $AutostartStatus }
   if ($VersionLine) { Write-Row 'Version' $VersionLine }
   Write-Host ''
 }
@@ -866,6 +1981,7 @@ try {
     $script:ReadOnly = $true
     $RoutesStatus = "would provision $WarpSlots local tunnels"
     Get-ServiceState
+    Get-AutostartPlan
     if (Test-UserPathContainsBin) {
       $PathStatus = 'already on user PATH'
     } else {
@@ -884,6 +2000,12 @@ try {
 
   $Temp = Join-Path ([IO.Path]::GetTempPath()) ("gretong-" + [Guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Force -Path $Temp | Out-Null
+  if ($Provision) {
+    New-Item -ItemType Directory -Force -Path $HomeDir | Out-Null
+    Set-Proxies
+    Write-Host "Routes: $($RoutesStatus)"
+    exit 0
+  }
   $file = Join-Path $Temp $Asset
   $sums = Join-Path $Temp 'SHA256SUMS'
 
@@ -933,6 +2055,7 @@ try {
   Set-Store
   Set-Proxies
   Start-ServiceIfWasRunning
+  Set-Autostart
   Add-UserPath
 
   Show-Summary

@@ -35,6 +35,8 @@ if /i "%A%"=="--check" goto check
 if /i "%A%"=="-check" goto check
 if /i "%A%"=="--dry-run" goto dryrun
 if /i "%A%"=="-dryrun" goto dryrun
+if /i "%A%"=="--provision" goto provision
+if /i "%A%"=="-provision" goto provision
 if /i "%A%"=="--help" goto help
 if /i "%A%"=="-help" goto help
 if /i "%A%"=="-h" goto help
@@ -79,6 +81,11 @@ goto args
 
 :dryrun
 set "PSARGS=%PSARGS% -DryRun"
+shift
+goto args
+
+:provision
+set "PSARGS=%PSARGS% -Provision"
 shift
 goto args
 
