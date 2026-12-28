@@ -28,7 +28,7 @@ $p="$env:TEMP\gretong-install.cmd"; Invoke-WebRequest -UseBasicParsing -Uri "htt
 
 The installer picks the archive for this machine, verifies it against `SHA256SUMS`, installs `gretong` to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\gretong`), adds that folder to your `PATH`, keeps the store private (`~/.gretong/store`), and prints the installed version. It also sets up exit routes: four local tunnels (`~/.gretong/warp/`, client pinned to wireproxy v1.1.3) are registered and started, and `~/.gretong/proxies.txt` is written for you. Nothing else to configure — run `gretong` and it works. Run the same command again later to upgrade.
 
-Want to look first? Add `--check` to see what it would do, or `--dry-run` to see the plan. On Windows use `-Check` or `-DryRun` (or pass `--check` / `--dry-run` to `install.cmd`). Pin a release with `--tag v1.0.4` (`-Tag v1.0.4`).
+Want to look first? Add `--check` to see what it would do, or `--dry-run` to see the plan. On Windows use `-Check` or `-DryRun` (or pass `--check` / `--dry-run` to `install.cmd`). Pin a release with `--tag v1.0.5` (`-Tag v1.0.5`).
 
 Set `GRETONG_NO_PROXIES=1` before running the installer to skip route provisioning.
 
@@ -55,7 +55,7 @@ gretong autostart  install, remove, or status the login service
 
 ## API
 
-OpenAI-compatible: `POST /v1/chat/completions`. Anthropic-compatible: `POST /v1/messages`. Both live under `http://127.0.0.1:20218/v1`, and any non-empty string works as the API key. List the `@grt/*` models with `curl http://127.0.0.1:20218/v1/models`.
+OpenAI-compatible: `POST /v1/chat/completions`, `POST /v1/responses` (Responses API, used by Codex), and `GET /v1/model_catalog` (Codex model catalog). Anthropic-compatible: `POST /v1/messages`. All live under `http://127.0.0.1:20218/v1`, and any non-empty string works as the API key. List the `@grt/*` models with `curl http://127.0.0.1:20218/v1/models`; every entry carries `context_length`, `max_output_tokens`, and `capabilities` when the provider reports them.
 
 OpenAI SDK (Python):
 
