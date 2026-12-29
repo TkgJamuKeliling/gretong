@@ -54,6 +54,7 @@ READ_ONLY=0
 ROUTES_STATUS=""
 WP_PRIV=""
 WP_PUB=""
+OPENSSL_BIN=""
 WARP_RATE_LIMITED=0
 
 if [ -t 1 ]; then
@@ -72,6 +73,19 @@ say() { printf '%s\n' "$*"; }
 warn() { printf '%s\n' "${YELLOW}warning:${RESET} $*" >&2; }
 die() { printf '%s\n' "${RED}error:${RESET} $*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# Prints an openssl that can make X25519 keys. macOS ships LibreSSL as
+# /usr/bin/openssl, which has no X25519, so prefer a real OpenSSL when present.
+openssl_bin() {
+  local o
+  for o in openssl /opt/homebrew/opt/openssl/bin/openssl /opt/homebrew/bin/openssl /usr/local/opt/openssl/bin/openssl; do
+    if command -v "$o" >/dev/null 2>&1 && "$o" genpkey -algorithm X25519 -out /dev/null 2>/dev/null; then
+      printf '%s\n' "$o"
+      return 0
+    fi
+  done
+  return 1
+}
 
 usage() {
   cat <<EOF
@@ -635,11 +649,11 @@ warp_keypair() {
   local der pub
   der="$TMP/warp-key.der"
   pub="$TMP/warp-pub.der"
-  if ! openssl genpkey -algorithm X25519 -outform DER -out "$der" 2>/dev/null; then
+  if ! "$OPENSSL_BIN" genpkey -algorithm X25519 -outform DER -out "$der" 2>/dev/null; then
     return 1
   fi
   tail -c 32 "$der" > "$TMP/warp-priv.bin" 2>/dev/null || return 1
-  if ! openssl pkey -inform DER -in "$der" -pubout -outform DER -out "$pub" 2>/dev/null; then
+  if ! "$OPENSSL_BIN" pkey -inform DER -in "$der" -pubout -outform DER -out "$pub" 2>/dev/null; then
     return 1
   fi
   tail -c 32 "$pub" > "$TMP/warp-pub.bin" 2>/dev/null || return 1
@@ -995,6 +1009,12 @@ warp_write_topup() {
     printf "MARK='%s'\n" "$PROXIES_MARK"
     cat <<'EOF'
 set -eu
+# macOS /usr/bin/openssl is LibreSSL and lacks X25519; prefer a capable binary.
+for _o in /opt/homebrew/opt/openssl/bin/openssl /opt/homebrew/bin/openssl /usr/local/opt/openssl/bin/openssl; do
+  if [ -x "$_o" ] && "$_o" genpkey -algorithm X25519 -out /dev/null 2>/dev/null; then
+    PATH="$(dirname "$_o"):$PATH"; export PATH; break
+  fi
+done
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 BIN="$DIR/wireproxy"
 PROXIES="$DIR/../proxies.txt"
@@ -1310,6 +1330,12 @@ warp_write_rotate() {
 #!/bin/sh
 # Rotates one local exit route to a fresh egress network when a provider cap is reached.
 set -u
+# macOS /usr/bin/openssl is LibreSSL and lacks X25519; prefer a capable binary.
+for _o in /opt/homebrew/opt/openssl/bin/openssl /opt/homebrew/bin/openssl /usr/local/opt/openssl/bin/openssl; do
+  if [ -x "$_o" ] && "$_o" genpkey -algorithm X25519 -out /dev/null 2>/dev/null; then
+    PATH="$(dirname "$_o"):$PATH"; export PATH; break
+  fi
+done
 
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 BIN="$DIR/wireproxy"
@@ -2157,6 +2183,11 @@ provision_proxies() {
   if ! have openssl; then
     ROUTES_STATUS="unavailable (openssl missing)"
     warn "openssl is missing; local exit routes were not installed"
+    return 0
+  fi
+  if ! OPENSSL_BIN=$(openssl_bin); then
+    ROUTES_STATUS="unavailable (openssl lacks X25519)"
+    warn "openssl has no X25519 support (macOS /usr/bin/openssl is LibreSSL); install OpenSSL 3+ (brew install openssl) and re-run the installer; local exit routes were not installed"
     return 0
   fi
   say "Provisioning $WARP_SLOTS local exit routes..."
